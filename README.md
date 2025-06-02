@@ -35,7 +35,7 @@ This section outlines how to run the backend locally using Docker Compose.
 ---
 
 ### 1. 📁 Project Structure
-
+```
 ai-travel-system/
 ├── api-gateway/
 ├── auth-service/
@@ -55,7 +55,7 @@ ai-travel-system/
 ├── docker-compose.yml
 ├── README.md
 └── requirements.txt
-
+```
 
 ---
 
@@ -126,8 +126,8 @@ Example endpoints:
 
 ---
 🤝 Contributing
-[Add your contributing guidelines here: branching, PR strategy, code style, testing, etc.]
+- [Add your contributing guidelines here: branching, PR strategy, code style, testing, etc.]
 
   
 📄 License
-[Specify your license here, e.g., MIT, Apache 2.0, etc.]
+- [Specify your license here, e.g., MIT, Apache 2.0, etc.]
