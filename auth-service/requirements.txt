@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+python-jose[cryptography]
+httpx # For communication with Azure AD B2C/MSAL endpoints
+# If storing user data in a separate DB:
+# sqlalchemy
+# pyodbc # For Azure SQL
