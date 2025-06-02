@@ -1,3 +1,4 @@
+
 # 🧠 AI Travel Assistance System – Backend
 
 This repository contains the **backend services** for the AI Travel Assistance System, built using a **microservice architecture**. It leverages **LangGraph** for AI workflow orchestration and integrates with external APIs like **Amadeus**, **TripAdvisor**, **Google Places**, and **Uber** to deliver a seamless travel planning experience.
@@ -92,35 +93,41 @@ ACCOMMODATION_SERVICE_URL="http://accommodation-service:8006"
 SIGHTSEEING_SERVICE_URL="http://sightseeing-service:8007"
 DINING_SERVICE_URL="http://dining-service:8008"
 TRANSPORT_SERVICE_URL="http://transport-service:8009"
+```
 
 
-3. 🚀 Run with Docker Compose
-In the root directory:
+---
+### 3. 🚀 Run with Docker Compose
 
+In the root directory, run:
+
+```bash
 docker-compose up --build
+```
+This will: 
+- Build Docker images
+- Start containers for each microservice
+- Mount local code for hot-reloading (in most services)
 
-This will:
 
-Build Docker images
-Start containers for each microservice
-Mount local code for hot-reloading (in most services)
+---
+### 4. 🌐 Accessing the API Gateway
 
-
-4. 🌐 Accessing the API Gateway
 Once running, access the API Gateway at:
-
+```bash
 http://localhost:8000
+```
+
 
 Example endpoints:
+- POST /auth/token – authenticate
+- POST /users/ – create a user
+- POST /chat/message – send a chat message
 
-POST /auth/token – authenticate
-POST /users/ – create a user
-POST /chat/message – send a chat message
-
-
-
+---
 🤝 Contributing
 [Add your contributing guidelines here: branching, PR strategy, code style, testing, etc.]
 
+  
 📄 License
 [Specify your license here, e.g., MIT, Apache 2.0, etc.]
