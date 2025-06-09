@@ -1,6 +1,9 @@
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from datetime import date, datetime, time
+from typing import List, Optional, Literal
+from pydantic import BaseModel, Field, conint
+
 
 class FlightSegment(BaseModel):
     airline: str
@@ -66,6 +69,57 @@ class Itinerary(BaseModel):
     start_date: date
     end_date: date
     flights: Optional[List[FlightOption]]
-    accommodation: Optional[AccommodationDetails]
+    accommodation: Optional[List[AccommodationDetails]]
+    dinning: List[Restaurant]
+    transport: List[TransportOption]
+    sightseeing: List[PointOfInterest]
     daily_plan: List[DayItinerary]
     user_preferences: Optional[dict] = Field(default_factory=dict)
+
+
+
+
+
+
+class UserPreferences(BaseModel):
+    """
+    A Pydantic model representing various user preferences for travel planning.
+    This schema is flexible and can be extended as new preference types are identified.
+    """
+    dietary_restrictions: Optional[List[str]] = Field(
+        default_factory=list,
+        description="List of dietary restrictions.",
+        examples=[["vegetarian", "gluten-free"], ["vegan"]]
+    )
+    cuisine_preferences: Optional[List[str]] = Field(
+        default_factory=list,
+        description="List of preferred cuisine types.",
+        examples=[["Italian", "Japanese"], ["local", "Thai"]]
+    )
+    travel_style: Optional[List[Literal["adventure", "luxury", "budget", "family-friendly", "solo-travel", "romantic", "cultural immersion"]]] = Field(
+        default_factory=list,
+        description="List of preferred travel styles.",
+        examples=[["adventure"], ["cultural immersion", "romantic"]]
+    )
+
+    preferred_activities: Optional[List[str]] = Field(
+        default_factory=list,
+        description="List of preferred activities during travel.",
+        examples=[["hiking", "cultural"], ["shopping", "nightlife"]]
+    )
+    interests: Optional[List[str]] = Field(
+        default_factory=list,
+        description="List of general interests.",
+        examples=[["history", "art"], ["nature", "photography"]]
+    )
+
+    preferred_transportation: Optional[List[Literal["flights", "trains", "car_rental", "public transport", "cruise"]]] = Field(
+        default_factory=list,
+        description="List of preferred transportation methods.",
+        examples=[["flights"], ["trains", "public transport"]]
+    )
+    accommodation_type: Optional[List[Literal["hotel", "hostel", "apartment", "resort", "guesthouse", "boutique hotel"]]] = Field(
+        default_factory=list,
+        description="List of preferred accommodation types.",
+        examples=[["hotel"], ["apartment", "boutique hotel"]]
+    )

@@ -1,22 +1,23 @@
 from fastapi import FastAPI, Depends, HTTPException, status, Request
 from pydantic import BaseModel
 import os
-import logging
 import json
 from typing import Dict, Optional, List
 from jose import jwt, JWTError
 from fastapi.security import OAuth2PasswordBearer
 import httpx # Keep httpx for other internal service calls if InternalHttpClient uses it
 
+
 # Import Google Gemini SDK
-import google.generativeai as genai
-from google.generativeai import types
+from google import genai
+from google.genai import types
 
 #  shared.utils.logging and shared.clients.http are available
 from shared.utils.logging import setup_logging
 from shared.clients.http import InternalHttpClient
-setup_logging()
-
+setup_logging("Chat-Service")
+import logging
+logger = logging.getLogger(__name__)
 app = FastAPI(title="Chat Service")
 
 # --- JWT Configuration (copied from auth-service for consistency) ---
@@ -30,6 +31,7 @@ TRAVEL_PLANNER_SERVICE_URL = os.getenv("TRAVEL_PLANNER_SERVICE_URL", "http://loc
 USER_SERVICE_URL = os.getenv("USER_SERVICE_URL", "http://localhost:8005")
 # GEMINI_API_URL is no longer directly used for generate_content with the SDK
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") # Leave empty for Canvas to provide at runtime
+client = genai.Client(api_key="GEMINI_API_KEY")
 
 travel_planner_client = InternalHttpClient(base_url=TRAVEL_PLANNER_SERVICE_URL)
 user_service_client = InternalHttpClient(base_url=USER_SERVICE_URL)

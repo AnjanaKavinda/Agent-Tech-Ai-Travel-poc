@@ -21,7 +21,6 @@ app = FastAPI()
 MAPS_ROUTING_API_KEY = os.getenv("MAPS_ROUTING_API_KEY")
 PUBLIC_TRANSIT_API_KEY = os.getenv("PUBLIC_TRANSIT_API_KEY")
 
-# --- Pydantic Models for Request Body (as per provided specification) ---
 
 class LocationPoint(BaseModel):
     """

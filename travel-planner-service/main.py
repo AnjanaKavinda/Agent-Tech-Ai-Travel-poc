@@ -53,9 +53,7 @@ class UserPreferencesTravelPlanner(BaseModel):
     dietary_restrictions: Optional[List[str]] = Field(None, description="e.g., 'vegetarian', 'gluten-free'")
     cuisine_preferences: Optional[List[str]] = Field(None, description="e.g., 'French', 'Italian'")
     travel_style: Optional[List[str]] = Field(None, description="e.g., 'foodie', 'adventure', 'relaxing'")
-    budget_range: Optional[str] = Field(None, description="e.g., 'luxury', 'mid-range', 'budget'")
     preferred_activities: Optional[List[str]] = Field(None, description="e.g., 'culinary tours', 'museums'")
-    max_travelers: Optional[int] = Field(None, description="Maximum number of travelers.")
     airlines: Optional[List[str]] = Field(None, description="Preferred airlines (e.g., 'Delta', 'Air France').")
     max_flight_price: Optional[float] = Field(None, description="Maximum acceptable total price for the flight.")
     cabin_class: Optional[str] = Field(None, description="Desired cabin class (e.g., 'economy', 'business', 'first').")
@@ -104,6 +102,55 @@ class ItineraryBuilderState(BaseModel):
     error_message: Optional[str] = None
 
 
+# Define a schema for an individual activity
+class DailyActivity(BaseModel):
+    """
+    Represents a single activity within a day's itinerary.
+    """
+    id: str = Field(
+        ..., # This remains a required field
+        description="A unique identifier for the activity, guaranteed to be unique across the entire trip.",
+        examples=["1", "41", "215"] # Updated examples for simpler IDs
+    )
+    summary: str = Field(
+        ...,
+        min_length=5,
+        max_length=100,
+        description="A brief summary or description of the activity.",
+        examples=["Morning guided tour of the Louvre Museum", "Evening dinner at a local Italian trattoria"]
+    )
+
+# Define a schema for a single day in the itinerary
+class ItineraryDay(BaseModel):
+    """
+    Represents a single day in the trip's itinerary, including activities.
+    """
+    day_date: date = Field(
+        ...,
+        description="The specific date for this day in the itinerary (YYYY-MM-DD)."
+    )
+    activities: List[DailyActivity] = Field(
+        ...,
+        description="A list of activities planned for this day.",
+        examples=[
+            [
+                {"id": "1", "summary": "Visit Eiffel Tower and enjoy a picnic."},
+                {"id": "2", "summary": "Cruise along the Seine River at sunset."}
+            ]
+        ]
+    )
+
+class TravelTripBigPicture(BaseModel):
+    """
+    A high-level schema for a travel trip, capturing only the detailed day-by-day itinerary.
+    """
+
+
+    itinerary: List[ItineraryDay] = Field(
+        ...,
+        description="A detailed day-by-day itinerary for the trip."
+    )
+    
 # --- Pydantic Models for Response Body (as per PDF specification) ---
 
 class TravelPlanResponse(BaseModel):

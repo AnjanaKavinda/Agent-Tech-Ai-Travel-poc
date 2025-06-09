@@ -1,0 +1,22 @@
+# Python bytecode and cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+*.sqlite3
+*.db
+*.env
+*.venv/
+
+
+# Virtual environments
+*.venv/
+venv/
+chat-service/chat-service_venv/
+travel-planner-service/travel-planner-service_venv/
+user-service/user-service_venv/
+
+
+# Logs and temp files
+*.log
