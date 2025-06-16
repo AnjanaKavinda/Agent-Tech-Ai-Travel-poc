@@ -16,7 +16,17 @@ venv/
 chat-service/chat-service_venv/
 travel-planner-service/travel-planner-service_venv/
 user-service/user-service_venv/
+dining-service/dinning-service_venv/
+sightseeing-service/sightseeing-service_venv/
+accommodation-service/accommodation-service_venv/
 
 
 # Logs and temp files
 *.log
+
+
+# Ignore specific files
+zzzzzzzzzz.py
+sdd.py
+travel-planner-service/utissl.py
+travel-planner-service/err.py
