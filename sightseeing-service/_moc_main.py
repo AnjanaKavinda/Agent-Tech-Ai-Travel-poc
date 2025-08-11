@@ -7,12 +7,15 @@ from google import genai
 from google.genai import types
 from _mock_utility import *
 import time
-client_initial_filter = genai.Client(api_key="AIzaSyAz_pthJzqHvXun4tRkiTLacAXkNhBIn48")
+# offiical account
+client_resn = genai.Client(api_key="AIzaSyCxluZs3V8w_Bfummuuayzfy8R-R5_0XEg")
+client_lctn_rmv = genai.Client(api_key="AIzaSyD_0R3Auj3KVnhHX7gaxv8bfh2QGmHK_iQ")
+client_get_place_types_from_preferences = genai.Client(api_key="AIzaSyD26cPJvng4265Jwt-QvW4gzKo6lvQMXRs")
 
-client_extract_standardized_locations = genai.Client(api_key="AIzaSyAWQhO1c76i_3c5_-lIE90G7X-l6Ki_hWg")
-client_get_place_types_from_preferences = genai.Client(api_key="AIzaSyBXJEHulq8cXUHIy236zAzpmhByFo6TPZ8")
-client_normalize = genai.Client(api_key="AIzaSyDaSpD68fLTMKFpoSgZ6zrQOxC7rvHRxV8")
 
+
+# normal account
+client_normalize = genai.Client(api_key="AIzaSyDaSpD68fLTMKFpoSgZ6zrQOxC7rvHRxV8") #
 client_recmnd = genai.Client(api_key="AIzaSyDgCmfhw2fBgLv9wlSuxaAHTAtl8BjCBGU")
 
 
@@ -48,6 +51,16 @@ class DetailedExperiencesRequest(BaseModel):
     exclude_ids: Optional[List[str]]
     include_ids: Optional[List[str]]
 
+class DetailedExperiencesRequest(BaseModel):
+    user_id: str
+    user_preferences: List[str]
+    add_experiences: Optional[List[str]]
+    remove_experiences: Optional[List[str]]
+    add_cities: Optional[List[str]]
+    remove_cities: Optional[List[str]]
+    exclude_experiences_ids: Optional[List[str]]
+    include_experiences_ids: Optional[List[str]]
+
 
 # Global user state storage
 global_user_states = {}
@@ -61,40 +74,67 @@ async def get_detailed_experiences(request: DetailedExperiencesRequest) -> Detai
     """
     print(f"Received request from user: {request}")
     user_id = request.user_id
+    print(" use id ", user_id , "  ??  ")
+
     try:
         # --- User State Management ---
         if user_id not in global_user_states:
             global_user_states[user_id] = {
                 "place_dict": {},
                 "api_response": {},
-                "exclude_ids": {} ,
-                "include_ids": {},
+                "exclude_ids": set(),
+                "exclude_ids_dict": {},
+                "include_ids": set(),
+                "include_ids_dict": {},
                 "final_recomnds": {},
-                "id_map": {}
+                "id_map": {},
+                "firsttime" : True
             }
         user_state = global_user_states[user_id]
         place_dict = user_state["place_dict"]
-        api_response = user_state["api_response"]
+        #api_response = user_state["api_response"]
         exclude_ids = user_state["exclude_ids"]
+        #exclude_ids_dict = user_state["exclude_ids_dict"]
         include_ids = user_state["include_ids"]
-        final_recomnds = user_state["final_recomnds"]
+        #include_ids_dict = user_state["include_ids_dict"]
+        #final_recomnds = user_state["final_recomnds"]
         id_map = user_state["id_map"]      
+        firsttime = user_state["firsttime"] 
 
+        if not firsttime:
+            # --- Prune Outdated Locations ---
+            # Use LLM to find locations in place_dict not present in core_locations_description
+            locations_to_remove = llm_find_locations_to_remove(list(place_dict.keys()), request.core_locations_description, client_lctn_rmv)
+            print(f"Locations to remove: {locations_to_remove}")
+            for loc in locations_to_remove:
+                place_dict.pop(loc, None)
 
+            locations = list(place_dict.keys())
+            locations = list(set(locations + request.location))
+            print(f"Locations after pruning: {locations}")
+            
+        else:
+            # First time, we need to extract locations from the request
+            locations = request.location
+            print(f"Initial locations extracted: {locations}")
+            firsttime = False
 
-        # --- Prune Outdated Locations ---
-        # Use LLM to find locations in place_dict not present in core_locations_description
-        locations_to_remove = llm_find_locations_to_remove(list(place_dict.keys()), request.core_locations_description, client_initial_filter)
-        print(f"Locations to remove: {locations_to_remove}")
-        for loc in locations_to_remove:
-            place_dict.pop(loc, None)
-            api_response.pop(loc, None)
-            # dict keys are case sensitive
-        locations = list(place_dict.keys())
-        print(f"Locations after pruning: {locations}")
+        # Update exclude/include ids from request
+        exclude_ids = set(exclude_ids).union(request.exclude_ids)
+        include_ids = set(include_ids).union(request.include_ids)
+
+        # Remove conflicting IDs from include_ids (give priority to exclude_ids)
+        conflict_ids = exclude_ids.intersection(include_ids)
+        if conflict_ids:
+            print(f"⚠️ Removing conflicting IDs from include_ids due to exclude priority: {conflict_ids}")
+            include_ids -= conflict_ids
+            
+        # keep a track of user faviorute and dislikes places to add them later to the response
+        include_ids_dict, exclude_ids_dict = split_place_dict_by_ids(place_dict, include_ids, exclude_ids)
+
         time.sleep(5)
         # --- Reason Analysis ---
-        actionmap = llm_should_call_place_api(locations, request.reason, client_initial_filter)
+        actionmap = llm_should_call_place_api(locations, request.reason, client_resn)
         # expecting output
         # {   location:action , location:action  }
         # where location is e.g; "Paris,France" or "Colombo,Srilanka"
@@ -104,6 +144,11 @@ async def get_detailed_experiences(request: DetailedExperiencesRequest) -> Detai
         exclude_places = request.exclude_places if request.exclude_places is not None else ["No any exclude places for this traveller"]
 
 
+        print()
+        print(f"Exclude IDs: {exclude_ids}")
+        print(exclude_ids_dict)
+        print(f"Include IDs: {include_ids}")
+        print(include_ids_dict)
         for location, action in actionmap.items():
 
         # Since we dont pay for number of reqeusts when using LLM, reqeusts count is not a concerns
@@ -112,6 +157,7 @@ async def get_detailed_experiences(request: DetailedExperiencesRequest) -> Detai
             if action == "NEW":
                 # --- Place Search Logic ---
                 preferred_attributes, avoided_attributes = normalize_travel_preferences(location, ', '.join(request.user_preferences_description), ', '.join(exclude_places), client_normalize)
+                e = input("Press Enter to continue...")  # Pause for user input
                 avoided_attributes = avoided_attributes if avoided_attributes is not None else [" No any avoided attributes for this traveller "]
                 place_types_to_search = get_place_types_from_preferences(goals, preferred_attributes, avoided_attributes, client_get_place_types_from_preferences)
                 print(f"Preferred attributes: {preferred_attributes}")
@@ -126,45 +172,57 @@ async def get_detailed_experiences(request: DetailedExperiencesRequest) -> Detai
                     
                 # Remove duplicates by Google place id
                 unique_results = list({place['id']: place for place in all_results}.values())
+                TO BE IMPLMEMENTED need to also remove duplicated by googleMapsUri
+                also consider attrations that fall under a main place. exmpale > goal fort is the main and there are smalll attrations within that fort
+
+                may have to cahnge the core main destination + attration module to support attartions ,POIs,actirvites that are not assciated ith a main destnation. exmapel sinharaja forest is not associaled with a main city
                 all_results = unique_results
                 #api_response[location] = unique_results
 
                 # Filter and assign temp ids ( preparing for recommendation LLM)
                 filtered_places, temp_id_map = filter_place_details_with_temp_ids(all_results)
+                e = input("Press Enter to continue...")  # Pause for user input
 
                 recoomnded_places = get_place_recommendations(goals, request.user_preferences_description, exclude_places, place_types_to_search, filtered_places, client_recmnd)
+                print(recoomnded_places)
                 raw_result = enrich_original_places_with_proprietary_data(recoomnded_places, temp_id_map)
 
+                e = input("Press Enter to continue...")  # Pause for user input
 
                 raw_result , id_map= assign_simple_ids(raw_result, id_map)
-                final_recomnds[location] = raw_result # save this as this is usefulll in update action
+                #final_recomnds[location] = raw_result # save this as this is usefulll in update action
                 filtered_profiles = [place for place in raw_result if place["id"] not in exclude_ids]
 
                 place_dict[location] = filtered_profiles
-            elif action == "UPDATE":
-                # Use cached API results, apply new exclude/include filters
-                raw_result = final_recomnds[location]
-
-                # Filter out excluded IDs
-                filtered_profiles = [place for place in raw_result if place["id"] not in exclude_ids]
-
-                place_dict[location] = filtered_profiles
-
-
+            
+        print("nn")
+        
+        # preseve user faviotires
+        place_dict = merge_place_dicts(place_dict, include_ids_dict)
+        place_dict = remove_places_from_dict(place_dict, exclude_ids_dict)
+        print("EEE")
         user_state["place_dict"] = place_dict
-        user_state["api_response"] = api_response
-        user_state["exclude_ids"] = exclude_ids
-        user_state["include_ids"] = include_ids
-        user_state["final_recomnds"] = final_recomnds
+        #user_state["api_response"] = api_response
+        user_state["exclude_ids"] = list(exclude_ids) # convert here becasue sets are not JSON serializable. a temporary fix for printing
+        user_state["include_ids"] = list(include_ids)
+        #user_state["include_ids_dict"] = include_ids_dict
+        #user_state["final_recomnds"] = final_recomnds
         user_state["id_map"] = id_map
+        user_state["firsttime"] = firsttime
+        print("AAA")
+
         global_user_states[user_id] = user_state
         pretty_json = json.dumps(user_state, indent=4)
 
         print(pretty_json)
+        sum_result = select_fields(place_dict)
+        print()
+        sum_result = json.dumps(sum_result, indent=4)
+        print(sum_result)
 
         response = DetailedExperiencesAgentResponse(
             user_id=user_id,
-            raw_response=raw_result,
+            raw_response=place_dict,
             summarized_response=sum_result,
         )
         return response

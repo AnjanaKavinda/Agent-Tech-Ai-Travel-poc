@@ -72,40 +72,31 @@ def select_fields(hotels_by_city):
         filtered_hotels = []
         for hotel in hotels:
             filtered_hotel = {
-                "Place name": hotel.get("name", ""),
-                "Location": hotel.get("location", ""),
-                "About": hotel.get("about_us", "")
+                "Id": hotel.get("id", ""),
+                "Place name": hotel.get("displayName", {}).get("text", ""),
+                "Location": hotel.get("formattedAddress", ""),
+                "About": hotel.get("summary", "")
             }
             filtered_hotels.append(filtered_hotel)
         new_dict[city] = filtered_hotels
 
     return new_dict
 
-
 def assign_simple_ids(places, id_mapping):
 
-
-
+    #print(id_mapping)
+    #print(f"Assigning simple IDs to {len(places)} places...")
     # Find the next available index to avoid overwriting existing keys
-    existing_indices = [int(key[2:]) for key in id_mapping.keys() if key.startswith("exp") and key[2:].isdigit()]
+    existing_indices = [int(key[4:]) for key in id_mapping.keys() if key.startswith("exp_") and key[4:].isdigit()]
     start_index = max(existing_indices) + 1 if existing_indices else 0
 
+    #print(f"Starting index for new IDs: {start_index}")
     for place in places:
         original_id = place.get("id")
 
-        # Check if this original_id already mapped to some idX
-        found_key = None
-        for k, v in id_mapping.items():
-            if v == original_id:
-                found_key = k
-                break
-
-        if found_key is not None:
-            new_id = found_key
-        else:
-            new_id = f"exp_{start_index}"
-            id_mapping[new_id] = original_id
-            start_index += 1
+        new_id = f"exp_{start_index}"
+        id_mapping[new_id] = original_id
+        start_index += 1
 
         # Update place ID and name
         place["id"] = new_id
@@ -130,7 +121,12 @@ def get_place_recommendations(traveller_goals, traveller_preferences, exclude_pl
         list: List of [tempId, flag, summary] entries for each place.
     """
 
-    candidate_places = candidate_places[:5] # this is a temp thing. remember to remove !!!
+    # Define the grounding tool
+    grounding_tool = types.Tool(
+        google_search=types.GoogleSearch()
+    )
+
+
     input_payload = {
         "traveller_goals": traveller_goals,
         "traveller_preferences": traveller_preferences,
@@ -167,15 +163,15 @@ For each candidate place, assess its suitability for this traveler based on:
 - Whether the place contains any excluded features from the exclude_places list.
 
 
-
+If the given context about a place is insufficient to determine suitability, use your own knowledge and perform a grounded Google search to make an informed judgment.
 
 Return your response as a list matching this format:
 - `tempId` (string): The identifier of the place.
 - `flag` (string): One of:
   - `"valid"` if the place aligns well with the traveler's interests and the preferred place type.
   - `"invalid"` if the place is clearly not suitable.
-  - `"N/A"` if you cannot determine suitability due to insufficient information.
-- `summary` (string): A brief summary of highlighting the place , tailored to the traveler's interests.
+  - `"N/A"` if you cannot determine suitability due to insufficient information, even after considering external sources.
+- `summary` (string): A brief summary highlighting the place, tailored to the traveler's interests.
 
 Example output format:
 {
@@ -195,7 +191,7 @@ Example output format:
     #print("111111")
     try:
         response = client.models.generate_content(
-            model="gemini-2.0-flash",
+            model="gemini-2.5-flash",
             contents=inputs,
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,
@@ -251,8 +247,23 @@ def google_places_text_search(text_query):
             search_results = response.json()
             if search_results and "places" in search_results:
                 for place in search_results["places"]:
-                    if int(place.get("userRatingCount", 0)) > 1000:
-                        filtered_places.append(place)
+
+                    ## NOTE DO NOT CHANGE THE PLACE SKIPPING ORDER
+
+                    
+                    # # thos are random places to take photos or expereince env , local life culture....etc. not a majoe thing or place. usually low number of ratings. maybe alowing recommnd LLM to decide this isntead of skipping here would be a good option
+                    if (place["primaryTypeDisplayName"]["text"] == "Tourist Attraction" and place["primaryType"] == "tourist_attraction") and (("editorialSummary" not in place) and (int(place.get("userRatingCount", 0)) < 1000)) : # if editorialSummary is there , we dont care the num of rating counts. othesie we do
+                        continue
+
+                    # relying on user rating count is faield attempt. as there are major destinations . palces with low user ratings counts ( 1000 <)
+                    # if int(place.get("userRatingCount", 0)) < 1000: 
+                    #   continue
+
+                    # this is a sub place under a main place. since we use the main palce , skip this
+                    if "containingPlaces" in place:
+                        continue
+
+                    filtered_places.append(place)
             page_token = search_results.get("nextPageToken")
             if not page_token:
                 break
@@ -266,6 +277,10 @@ def google_places_text_search(text_query):
         except json.JSONDecodeError:
             print(f"Failed to decode JSON response: {response.text}")
             break
+    
+    print()
+    print(f" there are {text_query} total {len(filtered_places)} and only keep first two")
+    filtered_places = filtered_places[:2] # this is a temp thing. remember to remove !!!
     return filtered_places
 
 
@@ -458,6 +473,111 @@ def extract_standardized_locations(sentences: List[str], client) -> List[str]:
     return locations
 
 
+
+
+def split_place_dict_by_ids(place_dict, include_ids=None, exclude_ids=None):
+    """
+    Splits place_dict into two dicts:
+    - One with places in include_ids (excluding any also in exclude_ids)
+    - One with places in exclude_ids
+
+    Parameters:
+        place_dict (dict): Original city -> list of place dicts.
+        include_ids (set or list or None): Place IDs to include. If None, include all.
+        exclude_ids (set or list or None): Place IDs to exclude. If None, exclude none.
+
+    Returns:
+        tuple:
+            - include_dict (dict): Places included by include_ids and not in exclude_ids.
+            - exclude_dict (dict): Places excluded by exclude_ids.
+    """
+    include_ids = set(include_ids) if include_ids else None
+    exclude_ids = set(exclude_ids) if exclude_ids else set()
+
+    include_dict = {}
+    exclude_dict = {}
+
+    for city, places in place_dict.items():
+        for place in places:
+            place_id = str(place.get("id"))
+
+            # Check exclusion first
+            if place_id in exclude_ids:
+                if city not in exclude_dict:
+                    exclude_dict[city] = []
+                exclude_dict[city].append(place)
+                continue
+
+            # Then check inclusion
+            if include_ids is None or place_id in include_ids:
+                if city not in include_dict:
+                    include_dict[city] = []
+                include_dict[city].append(place)
+
+    return include_dict, exclude_dict
+
+
+def remove_places_from_dict(main_dict, exclude_dict):
+    """
+    Removes places from main_dict if their 'name' matches any in exclude_dict,
+    regardless of 'id'.
+
+    Parameters:
+        main_dict (dict): Original city -> list of place dicts.
+        exclude_dict (dict): City -> list of places to remove (must include 'name').
+
+    Returns:
+        dict: Cleaned version of main_dict with matching names removed.
+    """
+    from copy import deepcopy
+
+    cleaned_dict = deepcopy(main_dict)
+
+    for city, excluded_items in exclude_dict.items():
+        if city not in cleaned_dict:
+            continue
+
+        exclude_names = {item["name"] for item in excluded_items}
+
+        new_places = [
+            place for place in cleaned_dict[city]
+            if place["name"] not in exclude_names
+        ]
+
+        if new_places:
+            cleaned_dict[city] = new_places
+        else:
+            del cleaned_dict[city]
+
+    return cleaned_dict
+
+
+def merge_place_dicts(main_dict, include_dict):
+    """
+    Merges include_dict into main_dict based on unique place 'name'.
+    If a place with the same name already exists under a city, it is skipped.
+
+    Parameters:
+        main_dict (dict): The base dictionary to merge into.
+        include_dict (dict): The new data to merge.
+
+    Returns:
+        dict: The updated main_dict with new places added (avoiding duplicates by name).
+    """
+    for city, new_items in include_dict.items():
+        if city in main_dict:
+            existing_names = {place["name"] for place in main_dict[city]}
+
+            for item in new_items:
+                if item["name"] in existing_names:
+                    continue  # Skip duplicate by name
+                main_dict[city].append(item)
+        else:
+            main_dict[city] = new_items
+
+    return main_dict
+
+
 # Define output schema for validation
 class PlaceTypes(BaseModel):
     place_types: List[str]
@@ -536,7 +656,7 @@ def get_place_types_from_preferences(
     inputs = [{"role": "user", "parts": [{"text": json.dumps(user_input)}]}]
     try:
         response = client.models.generate_content(
-            model="gemini-2.0-flash",
+            model="gemini-2.5-flash",
             contents=inputs,
             config=types.GenerateContentConfig(
                 system_instruction=sys,
@@ -624,8 +744,7 @@ def llm_should_call_place_api(locations, reason, client):
     Uses LLM to analyze the reason and decide if a new Google Place API call is needed.
     """
 
-    sys_ins="""
-
+    sys_ins = """
     System Instruction for LLM
 
     You are an intelligent location preference analyzer.
@@ -633,52 +752,48 @@ def llm_should_call_place_api(locations, reason, client):
     Your task is to examine a list of user reasons and a list of locations, and determine for each location whether the system should recommend:
 
     - "NEW": A new set of places in that location because the user has updated their preferences or seeks more detailed/localized experiences beyond previously covered ones.
-    - "UPDATE": An alternative recommendation in that location because the user disliked a previously recommended place, but preferences have not changed.
+    - "N/A": No recommendation is appropriate for this location, either because no relevant reason was provided or because the user is merely dissatisfied without preference changes.
 
     Input
-
     - reasons: A list of natural language statements explaining why the user is requesting something for one or more locations. These may include references to preference changes, dissatisfaction, requests for deeper exploration, etc.  
     - locations: A list of strings, each formatted as "City,Country", where a recommendation is expected.
 
     Output Format
 
-    Respond with a dictionary, where each key is a location from the input locations, and the corresponding value is one of:
+    Respond with a dictionary, where each key is a location from the input locations, and the corresponding value is either:
 
     - "NEW"
-    - "UPDATE"
+    - "N/A"
 
     Example:
 
     {
     "Paris,France": "NEW",
-    "Newyork,USA": "NEW",
-    "London,UK": "UPDATE"
+    "Newyork,USA": "N/A",
+    "Berlin,Germany": "N/A"
     }
 
     Logic to Follow
 
     1. If a reason mentions that the user:
     - Wants new types of experiences, deeper exploration, or localized discovery in a city,
-    - Has changed or refined their preferences for that city,
+    - Has changed or refined their preferences for that localized/city,
 
     Then mark that location as:
     "NEW"
 
-    2. If a reason mentions that the user:
-    - Disliked or wants to avoid a previously recommended place in a city,
-    - Has not updated preferences, just wants another suggestion,
+    2. For all other cases—including:
+    - Disliking or wanting to avoid a previously recommended place without updating preferences,
+    - No explicit or implicit mention of the location at all,
 
     Then mark that location as:
-    "UPDATE"
-
-    3. Default Behavior: If no clear reason is found for a location, you may return "NEW" by default, assuming the user seeks new input.
+    "N/A"
 
     Notes
 
     - Some reasons may reference multiple locations.
     - A reason can be long, vague, or nuanced—focus on identifying intent related to each location.
-    - Be strict about preference changes vs. dissatisfaction. That distinction drives "NEW" vs. "UPDATE".
-
+    - Be strict: Only label as "NEW" if there is clear evidence of preference evolution or desire for novel/localized experiences.
     """
 
     class LocationActionMap(BaseModel):
@@ -698,7 +813,9 @@ def llm_should_call_place_api(locations, reason, client):
             response_mime_type="application/json",
         )
     )
-    print(response)
+    #print(response)
     response = json.loads(response.text)
     return response
+
+
 
