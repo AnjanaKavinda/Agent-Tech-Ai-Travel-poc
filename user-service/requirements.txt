@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+sqlalchemy
+pydantic # For data validation
+pyodbc # Database driver for MS SQL Server

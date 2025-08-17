@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+langchain
+langgraph
+httpx # For calling other services (flight, accommodation, etc.)

@@ -6,9 +6,11 @@ __pycache__/
 
 # Environments
 */*-venv/
+*_venv/
+*-venv/
 venv/
 .env
 
+
 # Misc
 *.log
-*.txt

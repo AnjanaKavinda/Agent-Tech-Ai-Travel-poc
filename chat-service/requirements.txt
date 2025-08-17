@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+httpx # To communicate with travel-planner-service
+python-jose[cryptography] 
+pydantic 
+passlib[bcrypt]
+google-genai
