@@ -1,5 +1,0 @@
-fastapi
-uvicorn
-httpx
-# If using Amadeus official client:
-# amadeus # You might need to find a specific Python client or use direct HTTP calls
