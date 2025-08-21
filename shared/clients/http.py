@@ -2,6 +2,9 @@ import httpx
 import logging
 
 logger = logging.getLogger(__name__)
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
 
 # This is a basic example. In a real scenario, this would include
 # retry logic, timeout handling, and error standardization as per docs.

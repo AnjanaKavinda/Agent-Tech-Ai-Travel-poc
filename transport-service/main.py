@@ -1,226 +1,175 @@
 from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel, Field
-import os
-import logging
-from typing import List, Optional, Union, Dict, Any
-from datetime import datetime
+from utilit_system_instructions_schemas import *
 
-# Assuming shared utilities are correctly set up
-from shared.utils.logging import setup_logging
+from utilitt_funcs_trnport import *
 
-# Setup logging for the application
-setup_logging()
-logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
 app = FastAPI()
 
-# Retrieve API keys from environment variables (if any external APIs are used)
-# The prompt implies an "advanced backend that integrates with transportation providers"
-# so direct API keys might not be needed on this specific endpoint, but keeping placeholders.
-MAPS_ROUTING_API_KEY = os.getenv("MAPS_ROUTING_API_KEY")
-PUBLIC_TRANSIT_API_KEY = os.getenv("PUBLIC_TRANSIT_API_KEY")
 
-# --- Pydantic Models for Request Body (as per provided specification) ---
+# Global user state storage
+global_user_states = {}
 
-class LocationPoint(BaseModel):
-    """
-    Represents a geographical point with a name.
-    """
-    name: Optional[str] = Field(None, description="Name of the location.")
-    latitude: float = Field(..., description="Latitude of the location.")
-    longitude: float = Field(..., description="Longitude of the location.")
 
-class RouteRequest(BaseModel):
-    """
-    Defines a single leg of a journey for which to plan transport.
-    """
-    route_id: str = Field(..., description="A unique identifier for this specific travel route within the request.")
-    from_location: Union[str, LocationPoint] = Field(..., alias="from", description="The starting point for the route. Can be a landmark name, address string, or a LocationPoint object.")
-    to_location: Union[str, LocationPoint] = Field(..., alias="to", description="The destination point for the route. Can be a landmark name, address string, or a LocationPoint object.")
-    transport_mode: str = Field(..., description="The desired mode of transportation for this route.",
-                                 examples=["walk", "drive", "bicycle", "public_transit"])
-    departure_time: datetime = Field(..., description="The exact departure time from the 'from' location for this route, in ISO 8601 format (YYYY-MM-DDTHH:MM:SS).")
-    arrival_time: Optional[datetime] = Field(None, description="The desired arrival time at the 'to' location for this route, in ISO 8601 format (YYYY-MM-DDTHH:MM:SS).")
-
-class UserPreferencesTravel(BaseModel):
-    """
-    A flexible set of user-defined preferences to guide the transport planning.
-    """
-    preferred_modes: Optional[List[str]] = Field(None, description="A list of preferred transportation modes (e.g., 'taxi', 'public_transport', 'walking', 'cycling'). The API will prioritize these modes.")
-    avoid_tolls: Optional[bool] = Field(None, description="If true, the API will attempt to find routes that avoid toll roads.")
-    avoid_highways: Optional[bool] = Field(None, description="If true, the API will attempt to find routes that avoid highways.")
-    max_total_fare_usd: Optional[float] = Field(None, description="The maximum acceptable total fare in USD for the entire trip plan.")
-    optimize_for: Optional[str] = Field("duration", description="Specifies the primary optimization goal: 'duration' (default) or 'cost'.")
-
-class TravelPlanRequest(BaseModel):
-    """
-    The main request body for comprehensive local travel planning.
-    """
-    routes: List[RouteRequest] = Field(..., description="A list defining each leg of the journey for which to plan transport.")
-    user_preferences: Optional[UserPreferencesTravel] = Field(None, description="A flexible set of user-defined preferences to guide the transport planning.")
-
-# --- Pydantic Models for Response Body (as per provided specification) ---
-
-class StepDetail(BaseModel):
-    """
-    Represents an individual step or instruction for a route.
-    """
-    instruction: str = Field(..., description="A descriptive instruction for the step.")
-    distance_meters: Optional[float] = Field(None, description="The distance for this step in meters.")
-    duration_minutes: Optional[int] = Field(None, description="The duration for this step in minutes.")
-
-class RouteDetails(BaseModel):
-    """
-    Detailed information about the suggested route.
-    """
-    summary: Optional[str] = Field(None, description="A brief summary of the route.")
-    steps: Optional[List[StepDetail]] = Field(None, description="A list of individual steps or instructions for the route.")
-    polyline: Optional[str] = Field(None, description="An encoded polyline string representing the geographical path, suitable for map rendering.")
-
-class RouteResponse(BaseModel):
-    """
-    Represents a planned travel route within the trip plan.
-    """
-    route_id: str = Field(..., description="A unique identifier for the travel route, matching the route_id provided in the request.")
-    from_location: LocationPoint = Field(..., alias="from", description="The starting point of the route.")
-    to_location: LocationPoint = Field(..., alias="to", description="The destination point of the route.")
-    mode: str = Field(..., description="The suggested mode of transportation for this route (e.g., 'taxi', 'public_transport', 'walking', 'cycling').")
-    fare_usd: Optional[float] = Field(None, description="The estimated cost for this specific route in US Dollars.")
-    duration_minutes: int = Field(..., description="The estimated travel time for this route in minutes.")
-    route_details: Optional[RouteDetails] = Field(None, description="Detailed information about the suggested route.")
-
-class TripPlan(BaseModel):
-    """
-    The overall plan for the multi-route journey.
-    """
-    routes: List[RouteResponse] = Field(..., description="A list of planned travel routes.")
-
-class TravelPlanResponse(BaseModel):
-    """
-    The main response body for local travel planning.
-    """
-    trip_plan: TripPlan = Field(..., description="The overall plan for the multi-route journey.")
-
-# --- FastAPI Endpoint ---
-
-@app.post("/plan_travel", response_model=TravelPlanResponse, summary="Retrieve Comprehensive Local Travel Plan")
+@app.post("/manage_day_wise_itinerary", response_model=TravelPlanResponse, summary="Retrieve Comprehensive Day wise Itinerary Travel Plan")
 async def plan_travel(request: TravelPlanRequest):
-    """
-    Provides comprehensive local travel planning, including best route, estimated time, and fare for multiple travel routes.
-    This API leverages an advanced backend that integrates with transportation providers and routing services to offer
-    optimized trip plans based on user preferences.
-    """
-    logger.info(f"Received travel planning request for {len(request.routes)} routes.")
 
-    # Check for API keys for mock data fallback (if external services are not configured)
-    if not MAPS_ROUTING_API_KEY and not PUBLIC_TRANSIT_API_KEY:
-        logger.warning("Maps/Public Transit API keys not configured. Returning mock data as per specification example.")
+    print(f"Received request from user: {request}")
+    user_id = request.user_id
 
-        # Construct mock data based on the provided example response
-        mock_routes_response = [
-            RouteResponse(
-                route_id="route_paris_eiffel",
-                from_location=LocationPoint(name="Hotel Le Paris", latitude=48.8867, longitude=2.3431),
-                to_location=LocationPoint(name="Eiffel Tower", latitude=48.8584, longitude=2.2945),
-                mode="taxi",
-                fare_usd=8.50,
-                duration_minutes=20,
-                route_details=RouteDetails(
-                    summary="Direct taxi route via Rue de Rivoli.",
-                    steps=[
-                        StepDetail(instruction="Walk to taxi stand at Hotel Le Paris", distance_meters=50),
-                        StepDetail(instruction="Take taxi to Eiffel Tower", distance_meters=3000)
-                    ],
-                    polyline="encoded_polyline_string_for_map_rendering_1"
-                )
-            ),
-            RouteResponse(
-                route_id="route_eiffel_louvre",
-                from_location=LocationPoint(name="Eiffel Tower", latitude=48.8584, longitude=2.2945),
-                to_location=LocationPoint(name="Louvre Museum", latitude=48.8606, longitude=2.3376),
-                mode="public_transport",
-                fare_usd=4.25,
-                duration_minutes=40,
-                route_details=RouteDetails(
-                    summary="Metro Line 9 from Trocadéro to Palais Royal - Musée du Louvre.",
-                    steps=[
-                        StepDetail(instruction="Walk to Trocadéro Metro Station", distance_meters=500),
-                        StepDetail(instruction="Take Metro Line 9 (direction Mairie de Montreuil)", duration_minutes=15),
-                        StepDetail(instruction="Exit at Palais Royal - Musée du Louvre", duration_minutes=0),
-                        StepDetail(instruction="Walk to Louvre Museum entrance", distance_meters=200)
-                    ],
-                    polyline="encoded_polyline_string_for_map_rendering_2"
-                )
-            )
-        ]
-        return TravelPlanResponse(trip_plan=TripPlan(routes=mock_routes_response))
+    user_id = request.user_id
+    user_state = global_user_states.get(user_id) or initialize_user_state()
+    firsttime = user_state["firsttime"]
+    city_level_itinerary = user_state["city_level_itinerary"] # dict where keys are city ids and values are the daywise itinerary for that city
+    country_location_ids = user_state["country_location_ids"] # dict where keys are country ids and values are list of location ids for that country
+    country_level_itinerary = user_state["country_level_itinerary"] # dict where keys are country ids and values are the daywise itinerary for that country
+    high_level_itinerary = user_state["high_level_itinerary"] # core high level overview of the itinerary
+    regn_level_itinerary = user_state["regn_level_itinerary"]
 
-    # --- Actual API Logic (Placeholder for integration) ---
-    try:
-        # This is where the actual calls to external transportation providers and routing services would go.
-        # The logic would need to:
-        # 1. Iterate through each `RouteRequest` in `request.routes`.
-        # 2. For each route, determine the optimal path based on `transport_mode`, `departure_time`, `arrival_time`,
-        #    and `request.user_preferences`.
-        # 3. Call external APIs (e.g., Google Maps API, public transit APIs) for routing, duration, and fare estimation.
-        # 4. Construct `RouteResponse` objects from the API responses.
-        # 5. Handle cases where a specific route or service is unavailable or does not meet preferences.
 
-        planned_routes: List[RouteResponse] = []
+    # TODO: Add a processing layer to resolve  vague, fuzzy, ambiguous, unclear, or culturally dependent natural language date expressions 
+    # (e.g., "next month's 3rd Sunday") into explicit ISO 8601 format (YYYY-MM-DD) with weekday (e.g., "2026-05-17 Sunday").
+    # This will require an additional LLM inference layer integrated with Python's datetime and timezone libraries.
+    # Currently, itinerary generation is based on relative Day N references.
 
-        for route_req in request.routes:
-            logger.info(f"Planning route {route_req.route_id}: from {route_req.from_location} to {route_req.to_location} by {route_req.transport_mode}")
+    # NOTE: A pre-validation layer is required to ensure user-requested itinerary updates are logically and geographically feasible.
+    # Example: Reordering to visit Colombo after Berlin may be invalid if other cities in Sri Lanka or Germany are already sequenced.
+    # These types of inputs are likely the result of users testing hypothetical or intentionally unrealistic scenarios.
 
-            # Placeholder for actual routing logic and API calls
-            # In a real implementation, you would perform the routing here.
-            # For now, we'll simulate a generic response or an error if inputs are incomplete.
+    # NOTE : optimze the each city level update LLM call mechanism . 
+    # TO DO : support same city several times
+    # TO DO : update state varibles after updateing timeslots  , day   IDs
+    # Keep the current implementation for MVP
+    
 
-            # Example: Basic validation for location objects (assuming they are always LocationPoint for this placeholder)
-            if isinstance(route_req.from_location, str) or isinstance(route_req.to_location, str):
-                logger.warning(f"String locations provided for route {route_req.route_id}. Real API would resolve these to coordinates.")
-                # In a real scenario, you'd resolve these strings to coordinates first.
-                # For this placeholder, let's just make up some coordinates for the response.
-                from_coord = LocationPoint(name=route_req.from_location if isinstance(route_req.from_location, str) else route_req.from_location.name, latitude=0.0, longitude=0.0)
-                to_coord = LocationPoint(name=route_req.to_location if isinstance(route_req.to_location, str) else route_req.to_location.name, latitude=0.0, longitude=0.0)
-            else:
-                from_coord = route_req.from_location
-                to_coord = route_req.to_location
+    # ⚠️ NOTE: This code is synchronous.
+    # Each iteration performs multiple external API calls in sequence.
+    # Problems:
+    #   - Most of the time is spent waiting on network responses (I/O bound).
+    #   - Only one iteration runs at a time → overall runtime is much slower than necessary.
+    #
+    # Improvements needed:
+    #   1. Switch to asyncio + aiohttp (or similar async library) so that many API calls
+    #      can run concurrently instead of blocking one another.
+    #   2. If workload is very large, consider combining asyncio with ThreadPoolExecutor
+    #      to run multiple event loops in parallel threads.
+    #   3. Any shared/global state must be protected with a Lock to prevent data corruption
+    #      when accessed concurrently.
+    #
+    # Without these optimizations, runtime scales linearly with the number of iterations.
+    # With concurrency, API calls can overlap and total runtime can be reduced drastically.
 
-            # Simulate a planned route
-            simulated_duration = 30 # minutes
-            simulated_fare = 15.00 # USD
 
-            # Create a mock RouteResponse for each requested route
-            planned_routes.append(
-                RouteResponse(
-                    route_id=route_req.route_id,
-                    from_location=from_coord,
-                    to_location=to_coord,
-                    mode=route_req.transport_mode, # Use the requested mode for simplicity
-                    fare_usd=simulated_fare,
-                    duration_minutes=simulated_duration,
-                    route_details=RouteDetails(
-                        summary=f"Simulated route from {from_coord.name or 'start'} to {to_coord.name or 'end'} by {route_req.transport_mode}.",
-                        steps=[
-                            StepDetail(instruction=f"Simulated travel by {route_req.transport_mode}", duration_minutes=simulated_duration)
-                        ],
-                        polyline="simulated_polyline_string"
-                    )
-                )
-            )
+    if firsttime:
+        # for each user's firstime calling this , itilize the high level itinerary and treate all segments as new segments
 
-        logger.info("Successfully planned travel routes (real API integration placeholder).")
-        return TravelPlanResponse(trip_plan=TripPlan(routes=planned_routes))
 
-    except Exception as e:
-        logger.error(f"Error planning travel: {e}", exc_info=True)
-        # 500 Internal Server Error: Backend error or third-party API failure.
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Travel planning failed: {e}")
+        # Get the raw experiences object which is used for further downstream processings
+        experiences = request.experiences
+
+        location_ids_hierarchy = build_location_ids_hierarchy(experiences)
+
+        high_level_itinerary = handle_first_time_call(request, location_ids_hierarchy)
+
+      
+        experiences_basics = extract_filtered_experiences(experiences)
+        segments = high_level_itinerary["segments"]
+
+        print("1")
+
+
+        # Group all experience-related updates — additions, reorders, removals, and reschedules — by the relevant city ID
+        experiences_updates = filter_experience_updates_by_city(location_ids_hierarchy, request.itinerary_experience_updates, request.new_experiences_by_city, request.remove_experiences_by_city)
+        print("2")
+
+        day_number = 1
+        departure = "None"
+
+        final_itinerary, city_level_itinerary, country_location_ids, country_level_itinerary = build_full_multicountry_daywise_itinerary(segments, experiences_basics, day_number, departure, city_level_itinerary, country_location_ids, country_level_itinerary, experiences_updates)
+        print("end")
+
+
+    else:
+        # calling for update
+        general_considerations = request.considerations
+        itinerary_country_updates = request.itinerary_country_updates
+        new_countries_add = request.new_countries_add
+        countries_remove = request.countries_remove
+        itinerary_region_updates = request.itinerary_region_updates
+        new_regions_add_by_country = request.new_regions_add_by_country
+        regions_remove_by_country = request.regions_remove_by_country
+        itinerary_city_updates = request.itinerary_city_updates
+        new_cities_add_by_region = request.new_cities_add_by_region
+        cities_remove_by_region = request.cities_remove_by_region
+
+
+        # first update the high level overview of the itinerary
+        high_level_itinerary = update_high_level_itinerary__via_LLM(high_level_itinerary, itinerary_country_updates , new_countries_add , countries_remove , itinerary_region_updates , new_regions_add_by_country , regions_remove_by_country , itinerary_city_updates , new_cities_add_by_region , cities_remove_by_region, general_considerations)
+
+
+        raw_experiences_data = request.experiences
+        
+
+        location_ids_hierarchy = build_location_ids_hierarchy(raw_experiences_data)
+
+        # Group all experience-related updates — additions, reorders, removals, and reschedules — by the relevant city ID
+        experiences_updates = filter_experience_updates_by_city(location_ids_hierarchy, request.itinerary_experience_updates, request.new_experiences_by_city, request.remove_experiences_by_city)
+
+        print('UPDATE : 3')
+
+
+        experiences_basics = extract_filtered_experiences(raw_experiences_data)
+        segments = high_level_itinerary["segments"]
+        day_number = 1
+        departure = "None"
+
+        # Initialize and populate these while applying updates
+        temp_city_level_itinerary = {}
+        temp_country_location_ids = {}
+        temp_country_level_itinerary = {}
+
+
+        # Inner logic processes itinerary updates and populates the temporary state variables
+
+        # Each segment usually corresponds to a complete country or a specific part of it.
+        # It is possible for the same country to appear multiple times within the itinerary.
+        # For instance, a traveler might explore southern and central Italy first,
+        # then take a ship to Greece, explore Greece and nearby countries heading north,
+        # before re-entering Italy to explore northern regions and finally return to central Italy.
+
+
+
+        final_itinerary, temp_country_location_ids, temp_city_level_itinerary, temp_country_level_itinerary = update_itinerary_segments(
+            segments, experiences_basics, country_location_ids, high_level_itinerary, city_level_itinerary, experiences_updates, departure, day_number, temp_country_location_ids, temp_city_level_itinerary, temp_country_level_itinerary)
+        print('UPDATE : end')
+
+        # Replace the main state with updated temporary state
+        country_location_ids = temp_country_location_ids
+        city_level_itinerary = temp_city_level_itinerary
+        country_level_itinerary = temp_country_level_itinerary
+
+
+    user_state["high_level_itinerary"] = high_level_itinerary
+    user_state["country_location_ids"] = country_location_ids
+    user_state["regn_level_itinerary"] = regn_level_itinerary
+    user_state["city_level_itinerary"] = city_level_itinerary
+    user_state["country_level_itinerary"] = country_level_itinerary
+    user_state["firsttime"] = False
+    global_user_states[user_id] = user_state
+
+
+    # Prepare response
+    response = TravelPlanResponse(
+        user_id=user_id,
+        raw_response=final_itinerary,  # low level version
+        summarized_response=None  # Add summarization logic if needed. or high lvel version
+    )
+    return response
 
 # --- Uvicorn Server Runner ---
 if __name__ == "__main__":
     import uvicorn
-    # To run this file: uvicorn your_module_name:app --reload --port 8006
+    # To run this file: uvicorn your_module_name:app --reload --port 8007
     # Replace 'your_module_name' with the actual name of this Python file (e.g., main or api)
-    uvicorn.run(app, host="0.0.0.0", port=8006)
+    uvicorn.run(app, host="0.0.0.0", port=8007)

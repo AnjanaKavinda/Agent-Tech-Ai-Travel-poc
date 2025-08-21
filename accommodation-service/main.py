@@ -16,6 +16,9 @@ logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
 app = FastAPI()
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
 
 # Retrieve API keys from environment variables
 TRIPADVISOR_API_KEY = os.getenv("TRIPADVISOR_API_KEY")

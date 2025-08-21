@@ -84,8 +84,9 @@ flowchart LR
    - The **Chat Agent Microservice** supervises two sub-agents:
      - **Experience Agent** (for sightseeing/experience updates)
      - **Itinerary Agent** (for itinerary management)
-   - These sub-agents are still under testing.  
-     **Do not** send queries that would cause the Chat Agent to invoke them until further notice.
+   - These Itinerary Agent is still under testing.  
+     **Do not** send queries that would cause the Chat Agent to invoke that.
+   - Refer the provided user_smaple_requests.txt for testing.  
 
 
 2. **Thread ID usage for testing**

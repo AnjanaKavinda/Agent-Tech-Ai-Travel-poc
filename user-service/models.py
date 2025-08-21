@@ -8,6 +8,9 @@ from datetime import datetime, timezone # Import timezone for utcnow replacement
 
 # Assuming shared.schemas.itinerary and shared.schemas.preferences exist as Pydantic models
 # For simplicity in this context, we will treat JSON fields as directly storing dicts.
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
 
 class User(Base):
     __tablename__ = "users"

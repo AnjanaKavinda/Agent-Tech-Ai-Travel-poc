@@ -8,7 +8,7 @@ from models import (
 )
 from utils import call_microservice, save_user_state, get_user_state, create_fresh_state, merge_diff_results, clean_conflicts_with_truth, save_user_state_changes
 
-app = FastAPI(title="Stateful Async Experience API")
+app = FastAPI(title="Stateful Async API")
 
 # ---------------------------
 # 1. Suggest Experience Endpoint
@@ -85,37 +85,36 @@ async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
     updated_experiences_data = state.get('raw_experience_response')
     consolidated_updates_list = state.get('consolidated_updates_list')
     # clear the consolidated_updates_list after it gotten
-    # NOTE : TO BE IMPLEMENTED 
+
     # merge all the consolidated updates
     consolidated_updates =  merge_diff_results(consolidated_updates_list)
 
     final_consolidated_updates = clean_conflicts_with_truth(consolidated_updates, updated_experiences_data)
 
     # NOTE other fields t o be implemented after activiity API
-    # NOTE : TO BE IMPLEMENTED 
     state = get_user_state(req.user_id)
     payload = {
         "user_id" : req.user_id,
-        "starting_location": ["newyorck , usa"], # use user ip or as k him
+        "starting_location": req.user_starting_location,
         "considerations": req.considerations,
         "experiences": updated_experiences_data,
         "accomodations": [],
         "dinning": [],
         "flightis": [],
         "itinerary_country_updates": req.itinerary_country_updates,
-        "new_countries_add": [],
-        "countries_remove": [],
+        "new_countries_add": final_consolidated_updates["new_countries_add"],
+        "countries_remove": final_consolidated_updates["countries_remove"],
         "itinerary_region_updates": req.itinerary_region_updates,
-        "new_regions_add_by_country": [],
-        "regions_remove_by_country": [],
+        "new_regions_add_by_country": final_consolidated_updates["new_regions_add_by_country"],
+        "regions_remove_by_country": final_consolidated_updates["regions_remove_by_country"],
         "itinerary_city_updates": req.itinerary_city_updates,
-        "new_cities_add_by_region": [],
-        "cities_remove_by_region": [],
+        "new_cities_add_by_region": final_consolidated_updates["new_cities_add_by_region"],
+        "cities_remove_by_region": final_consolidated_updates["cities_remove_by_region"],
         "itinerary_experience_updates": req.itinerary_experience_updates,
-        "new_experiences_by_city": [],
-        "remove_experiences_by_city": [],
+        "new_experiences_by_city": final_consolidated_updates["new_experiences_by_city"],
+        "remove_experiences_by_city": final_consolidated_updates["remove_experiences_by_city"],
     }
-    # NOTE : TO BE IMPLEMENTED 
+
     microservice_response = await call_microservice(
         "http://0.0.0.0:8007/manage_day_wise_itinerary",
         payload=payload

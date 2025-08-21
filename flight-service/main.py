@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
 app = FastAPI()
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
 
 # Amadeus API configuration (replace with actual Amadeus client if used)
 AMADEUS_API_KEY = os.getenv("AMADEUS_API_KEY")

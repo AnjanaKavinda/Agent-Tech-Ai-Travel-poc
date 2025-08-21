@@ -1,15 +1,6 @@
 from utilit_system_instructions_schemas import *
 import json
-# Import Google Gemini SDK
-from google.genai import types
-import json
-import time
-from google import genai
-
-# Define the grounding tool
-grounding_tool = types.Tool(
-    google_search=types.GoogleSearch()
-)
+import re
 
 from dotenv import load_dotenv
 import os
@@ -21,7 +12,14 @@ api_key_4 = os.getenv('API_KEY_4')
 api_key_5 = os.getenv('API_KEY_5')
 api_key_6 = os.getenv('API_KEY_6')
 
-grounding_tool = "google_search"
+
+# Import Google Gemini SDK
+from google.genai import types
+from google import genai
+# Define the grounding tool
+grounding_tool = types.Tool(
+    google_search=types.GoogleSearch())
+
 gemini_client_initial_plan = genai.Client(api_key=api_key_1)
 gemini_client_initial_high_level_plan = genai.Client(api_key=api_key_2)
 single_city_plan_build_client =  genai.Client(api_key=api_key_3)
@@ -30,8 +28,11 @@ update_high_level_itinerary_client = genai.Client(api_key=api_key_5)
 update_city_level_itinerary_client = genai.Client(api_key=api_key_6)
 
 
+
+
 def initialize_user_state():
     return {
+        "regn_level_itinerary" : {},
         "city_level_itinerary": {},
         "country_location_ids": {},
         "country_level_itinerary": {},
@@ -48,10 +49,12 @@ def handle_first_time_call(request, location_ids_hierarchy):
     raw_experiences_data = request.experiences
     main_destinations = build_main_destinations_from_raw_experiences_data(raw_experiences_data)
 
-    general_considerations = request.general_considerations
+    general_considerations = request.considerations
     itinerary_country_updates = request.itinerary_country_updates
     itinerary_city_updates = request.itinerary_city_updates
     itinerary_region_updates = request.itinerary_region_updates
+
+
 
 
     # Get the initial travel plan from the LLM
@@ -60,7 +63,7 @@ def handle_first_time_call(request, location_ids_hierarchy):
     # Since the raw LLM response cannot be used for downstream processing, it is parsed into a structured dictionary
     high_level_itinerary = parse_initial_high_level_itinerary(starting_location, llm_response, location_ids_hierarchy)
     
-    return high_level_itinerary, location_ids_hierarchy # for downtream usage
+    return high_level_itinerary
 
 
 
@@ -194,6 +197,175 @@ def get_initial_plan(
 
 
 
+
+def format_itinerary(itinerary: dict) -> dict:
+    """
+    Formats an itinerary dictionary by ensuring day and timeslot IDs are correctly
+    sequenced and aligned with their keys.
+
+    Args:
+        itinerary: A dictionary representing a travel itinerary.
+
+    Returns:
+        The formatted itinerary dictionary.
+    """
+    for day_key, day_data in itinerary.items():
+        try:
+            day_number = int(day_key.split(' ')[1])
+            expected_day_id = f"day_{day_number}"
+            
+            # Verify and fix the day_id
+            if day_data.get("day_id") != expected_day_id:
+                day_data["day_id"] = expected_day_id
+
+            # Verify and fix the timeslot IDs
+            if "timeslots" in day_data:
+                for i, timeslot in enumerate(day_data["timeslots"], 1):
+                    expected_timeslot_id = f"{expected_day_id}_slot_{i}"
+                    timeslot["timeslot_id"] = expected_timeslot_id
+        
+        except (ValueError, IndexError):
+            # This handles cases where the day_key format is unexpected,
+            # for example, "Day One" instead of "Day 1".
+            continue
+
+    return itinerary
+
+
+
+def merge_country_itineraries_by_day(itinerary_data: dict) -> dict:
+    """
+    Merges a nested itinerary dictionary (structured by country ID and segments)
+    into a single, flat itinerary where the top-level keys are the days.
+
+    This function correctly handles the nested structure created by a function
+    like 'save_nested_country_itinerary', which groups itineraries into
+    numbered segments ('1', '2', etc.) for each country.
+
+    Args:
+        # Example data where `country_01` is nested and `country_02` is flat.
+        itinerary_data = {
+            "country_01": {
+                "1": {
+                    "Day 1": {
+                        "day_id": "day_1",
+                        "timeslots": [
+                            { "timeslot_id": "day_1_slot_1", "time": "9:00 am - 10:30 am", "city_id": "city_01", "title": "Arrival" },
+                            { "timeslot_id": "day_1_slot_2", "time": "10:30 am - 12:30 pm", "city_id": "city_01", "title": "Willis Tower" }
+                        ]
+                    }
+                },
+                "2": {
+                    "Day 2": {
+                        "day_id": "day_2",
+                        "timeslots": [
+                            { "timeslot_id": "day_2_slot_1", "time": "8:00 am - 9:00 am", "city_id": "city_01", "title": "Breakfast" }
+                        ]
+                    }
+                }
+            },
+            "country_02": {
+                "Day 3": {
+                    "day_id": "day_3",
+                    "timeslots": [
+                        { "timeslot_id": "day_3_slot_1", "time": "10:00 am - 12:00 pm", "city_id": "city_02", "title": "Eiffel Tower" }
+                    ]
+                }
+            }
+        }
+
+
+    Returns:
+        dict: A single, sorted dictionary with "Day X" as top-level keys,
+              containing a chronological list of all timeslots.
+    """
+    merged_itinerary = {}
+
+    for country_id, country_data in itinerary_data.items():
+        # A temporary dictionary to flatten segments for the current country
+        country_days = {}
+        
+        # Check if the data is a flat dictionary or nested in segments.
+        # This handles both cases created by save_nested_country_itinerary.
+        if isinstance(country_data, dict) and '1' in country_data:
+            # Case 1: Data is nested with segment keys ('1', '2', etc.).
+            # We must iterate through each segment to get the day data.
+            for segment_key, segment_itinerary in country_data.items():
+                country_days.update(segment_itinerary) # note that here , there is no risk or overwriting as there are not going to be same "Day N" key dicts in the system
+        else:
+            # Case 2: Data is a flat dictionary of days (e.g., for a new country_id).
+            country_days = country_data
+        # Now, for this country , data is like {"Day 1": ..., "Day 2": ...}
+
+        # Now, iterate through the days we've collected for this country
+        for day_key, schedule in country_days.items():
+            if day_key not in merged_itinerary:
+                # If the day is new to the merged itinerary, add it as is.
+                merged_itinerary[day_key] = schedule
+            else:
+                # If the day already exists, we must merge the timeslots.
+                # This handles itineraries that span multiple segments for the same day.
+                if "timeslots" in merged_itinerary[day_key] and "timeslots" in schedule:
+                    merged_itinerary[day_key]["timeslots"].extend(schedule["timeslots"])
+
+    # fix any timeslots and day ids conflicts
+    merged_itinerary = format_itinerary(merged_itinerary)
+    # NOTE : that we are updating all the days and timeslot ids.other states who carry those needs to be updated
+    
+    # Finally, sort the top-level days by their number ("Day 1", "Day 2", etc.).
+    sorted_itinerary = dict(
+        sorted(
+            merged_itinerary.items(),
+            key=lambda item: int(item[0].split(" ")[1]) if item[0].startswith("Day ") else float("inf")
+        )
+    )
+
+    return sorted_itinerary
+
+
+
+def merge_city_itineraries_by_day(itinerary_data: dict) -> dict:
+    """
+    Merges a dictionary of isolated itineraries (grouped by city id)
+    into a single itinerary dictionary where the top-level keys are the days.
+
+    This version is modified to handle the new data structure where each day
+    has a list of timeslot dictionaries.
+
+    Args:
+        itinerary_data (dict): A dictionary where top-level keys are city_ids,
+                               and the values are dictionaries with "Day X" as keys.
+                               Each day now contains a 'timeslots' list.
+
+    Returns:
+        dict: A new dictionary with "Day X" as the top-level keys, and the merged
+              day-wise itinerary as values.
+    """
+    merged_itinerary = {}
+
+    # Iterate through the top-level dictionary, which groups itineraries by city ID.
+    for city_id, days_data in itinerary_data.items():
+        # Iterate through each day's itinerary for the current city.
+        for day, day_details in days_data.items():
+            # If this is the first time we've encountered this day,
+            # initialize its entry in the merged itinerary.
+            if day not in merged_itinerary:
+                merged_itinerary[day] = {
+                    "day_id": day_details.get("day_id", None),
+                    "timeslots": []
+                }
+            
+            # Since 'day_details' is now a dictionary containing a 'timeslots' list,
+            # we need to extend the list in the merged itinerary with the
+            # timeslots from the current city's itinerary.
+            # Using .get() for safety in case 'timeslots' key is missing.
+            merged_itinerary[day]["timeslots"].extend(day_details.get("timeslots", []))
+
+    merged_itinerary = format_itinerary(merged_itinerary)
+
+    return merged_itinerary
+
+
 def build_location_ids_hierarchy(data):
     """
     Builds a simplified ids hierarchical structure (Country → Region → City) from the full travel data.
@@ -297,6 +469,35 @@ def parse_initial_high_level_itinerary(user_origin, itinerary, id_dict):
     except Exception as e:
         print(f"Error during Gemini API call for itinerary parsing: {e}")
         return None
+
+
+def add_custom_fields_to_timeslots(
+    itinerary,
+    custom_fields
+):
+    """
+    Adds arbitrary custom fields to each timeslot in an itinerary.
+    
+    Args:
+        itinerary (Dict[str, Any]): The existing itinerary dictionary.
+        custom_fields (Dict[str, Any]): Key-value pairs to add to each timeslot.
+    
+    Returns:
+        Dict[str, Any]: A new itinerary dictionary with custom fields added.
+    """
+    from copy import deepcopy
+    updated_itinerary = deepcopy(itinerary)
+
+    for day_key, day_content in updated_itinerary.items():
+        timeslots = day_content.get("timeslots", [])
+        if not timeslots:
+            continue  # Skip days with no timeslots
+        for slot in timeslots:
+            for key, value in custom_fields.items():
+                slot[key] = value
+
+    return updated_itinerary
+
 
 
 def build_single_national_region_experience_itinerary(
@@ -409,18 +610,28 @@ def build_single_country_itinerary(segment, experiences_basics, day_number, depa
     for loc_id in filtered_ids:
         if loc_id.startswith("city_"):
             city_itinerary, departure, day_number = build_single_city_itinerary(loc_id, country_data, segment, departure, day_number, experiences_updates.get(loc_id))
-
+            region_id = get_region_id(country_data, loc_id)
         elif loc_id.startswith("exp_"):
-
+            region_id = "None"
             city_itinerary, departure, day_number = build_single_national_region_experience_itinerary(loc_id, segment, country_data, departure, day_number, experiences_updates.get(loc_id))
-
         else:
             raise Exception
 
-        temp_city_lvl_itns = save_nested_city_itinerary(temp_city_lvl_itns, loc_id, city_itinerary)
+        
+        custom_fields = {
+            "city_id": loc_id,
+            "region_id": region_id,
+            "country_id": country_id}
+        
+        city_itinerary = add_custom_fields_to_timeslots(city_itinerary, custom_fields)
 
+
+        temp_city_lvl_itns = save_nested_city_itinerary(temp_city_lvl_itns, loc_id, city_itinerary)
+        
     # create a single daywise itinerary for this country/segment by incooperating all the locations in that country
     country_daywise_itinerary = merge_city_itineraries_by_day(temp_city_lvl_itns)
+    # NOTE : inside the merge_city_itineraries_by_day() , the timeslots ids are updates. but  temp_city_lvl_itns contain old ids. that must be updates as now we have updates all timeslots ids
+
 
     return (
         country_id,
@@ -455,10 +666,12 @@ def build_full_multicountry_daywise_itinerary(segments, experiences_basics, day_
         ) = build_single_country_itinerary(segment, experiences_basics, day_number, departure, experiences_updates)
         print("5")
         country_location_ids = merge_country_location_ids(country_location_ids, country_id, visited_city_ids) #
-        city_level_itinerary = {**city_level_itinerary, **city_itns} # NO SAME CITY TWICE
+        city_level_itinerary = {**city_level_itinerary, **city_itns} # NO SAME CITY TWICE. CURRENTLY WE DONT SUPPORT SAME CITY AS SAME COUNTRY MECHANISM
         country_level_itinerary = save_nested_country_itinerary(country_level_itinerary, country_id, country_daywise) #
     print("6")
     final_itinerary = merge_country_itineraries_by_day(country_level_itinerary) # 
+    # NOTE : inside the merge_country_itineraries_by_day() , the timeslots ids are updates. but  other stat varibles still contain old ids. 
+
     return final_itinerary, city_level_itinerary, country_location_ids, country_level_itinerary # 
 
 
@@ -509,15 +722,15 @@ def update_high_level_itinerary__via_LLM(
             'text': (
                 f"current_high_level_itinerary: {current_itinerary}, "
                 f"itinerary_country_updates: {country_updates}, "
-                f"new_countries_add: {new_countries_to_add}, "
-                f"countries_remove: {countries_to_remove}, "
+                f"countries_that_must_present: {new_countries_to_add}, "
+                f"countries_that_must_not_present: {countries_to_remove}, "
                 f"itinerary_region_updates: {region_updates}, "
-                f"new_regions_add_by_country: {new_regions_by_country}, "
-                f"regions_remove_by_country: {regions_to_remove_by_country}, "
+                f"regions_that_must_present: {new_regions_by_country}, "
+                f"regions_that_must_not_present: {regions_to_remove_by_country}, "
                 f"itinerary_city_updates: {city_updates}, "
-                f"new_cities_add_by_region: {new_cities_by_region}, "
+                f"cities_that_must_present: {new_cities_by_region}, "
                 f"cities_remove_by_region: {cities_to_remove_by_region}, "
-                f"special_user_considerations: {special_user_considerations}"
+                f"special_considerations: {special_user_considerations}"
             )
         }]
     }
@@ -596,19 +809,19 @@ def update_itinerary_segments(
 
             last_visited_location_ids = country_location_ids[country_id]
             print("Last visited locations:")
-            print(json.dumps(last_visited_location_ids, indent=2))
+            #print(json.dumps(last_visited_location_ids, indent=2))
 
             # Current segment's ordered location IDs, filtered for uniqueness
             city_order_ids = get_unique_strings(segment["location_order_ids"])
             print("Current segment city order IDs:")
-            print(json.dumps(city_order_ids, indent=2))
+            #print(json.dumps(city_order_ids, indent=2))
 
             # Clean city IDs from artifacts to retain only valid ones
             real_city_ids = get_all_location_based_ids(country_dict)
             current_segment_loc_ids = filter_valid_city_ids(city_order_ids, real_city_ids)
 
             print("Filtered current segment location IDs:")
-            print(json.dumps(current_segment_loc_ids, indent=2))
+            #print(json.dumps(current_segment_loc_ids, indent=2))
 
             # Retrieve location IDs for this country in other segments, excluding current
             loc_ids_other_segments = get_location_ids_by_country_id(high_level_itinerary, segment_id, country_id)
@@ -633,10 +846,11 @@ def update_itinerary_segments(
                     print(f"Adding new city/experience: {loc_id}")
 
                     if loc_id.startswith("city_"):
+                        region_id = get_region_id(country_dict, loc_id)
                         city_itinerary, departure, day_number = build_single_city_itinerary(loc_id, country_dict, segment, departure, day_number, itinerary_experience_updates.get(loc_id))
 
                     elif loc_id.startswith("exp_"):
-
+                        region_id = "None"
                         city_itinerary, departure, day_number = build_single_national_region_experience_itinerary(loc_id, segment, country_dict, departure, day_number, itinerary_experience_updates.get(loc_id))
 
 
@@ -660,6 +874,15 @@ def update_itinerary_segments(
                     city_itinerary, departure = extract_itinerary_and_departure(laste_updated_city_itinary)
                     last_day = get_last_day_number_used(city_itinerary)
                     day_number = last_day + 1  # Update for next city
+                    region_id = get_region_id(country_dict, loc_id)
+
+
+                custom_fields = {
+                    "city_id": loc_id,
+                    "region_id": region_id,
+                    "country_id": country_id}
+                
+                city_itinerary = add_custom_fields_to_timeslots(city_itinerary, custom_fields)
 
                 temp_city_lvl_itns = save_nested_city_itinerary(temp_city_lvl_itns, loc_id, city_itinerary)
 
@@ -818,6 +1041,29 @@ def get_country_by_id(itinerary: list[dict], country_id: str) -> dict | None:
     return next((country for country in itinerary if country.get('id') == country_id), None)
 
 
+
+def get_region_id(data: dict, city_id: str) -> str | None:
+    """
+    Finds the region ID for a given city ID within a nested data structure.
+
+    Args:
+        data: The dictionary containing country, regions, and cities.
+        city_id: The ID of the city to look for.
+
+    Returns:
+        The ID of the region the city belongs to, or None if the city is not found.
+    """
+    # Use .get() to safely access 'regions' and default to an empty list
+    # if the key is not present, preventing errors.
+    for region in data.get("regions", []):
+        # Similarly, use .get() to safely access 'cities'.
+        for city in region.get("cities", []):
+            if city.get("id") == city_id:
+                # If the city ID matches, return the ID of the current region.
+                return region.get("id")
+
+    # If the loops complete without finding a match, return None.
+    return None
 
 
 def get_city_by_id(country_data, target_city_id):
@@ -1587,8 +1833,6 @@ def update_city_itin_LLM(current_itin, ideal_route, city_with_all_exps, conn_cit
 
 
 
-import re
-
 def extract_itinerary_and_departure(itinerary_data):
     """
     Parses the LLM-generated itinerary dict and separates day-wise itinerary and departure text.
@@ -1605,7 +1849,7 @@ def extract_itinerary_and_departure(itinerary_data):
 def get_last_day_number_used(city_plan: dict) -> int:
     """
     Returns the last day number used in a city plan JSON.
-    Assumes keys are like 'Day 01', 'Day 02', etc.
+    Assumes keys are like 'Day N' with no leading zeros.
     """
     if not city_plan:
         return 0
@@ -1619,91 +1863,6 @@ def get_last_day_number_used(city_plan: dict) -> int:
     return max(day_numbers) if day_numbers else 0
 
 
-
-def merge_city_itineraries_by_day(itinerary_data):
-    """
-    Merges a dictionary of isolated itineraries (grouped by city or experience ID)
-    into a single itinerary dictionary where the top-level keys are the days.
-
-    Args:
-        itinerary_data (dict): A dictionary where top-level keys are city_ids or exp_ids,
-                               and the values are dictionaries with "Day X" as keys.
-
-    Returns:
-        dict: A new dictionary with "Day X" as the top-level keys, and the merged
-              day-wise itinerary as values.
-    """
-    merged_itinerary = {}
-
-    for city_or_exp_id, days_data in itinerary_data.items():
-        for day, schedule in days_data.items():
-            if day not in merged_itinerary:
-                merged_itinerary[day] = {}
-            
-            # Since the original data is an itinerary, activities for a single day
-            # are broken down into 'morning', 'afternoon', 'night'. We need to
-            # merge these time slots.
-            for time_of_day, activities in schedule.items():
-                if time_of_day not in merged_itinerary[day]:
-                    merged_itinerary[day][time_of_day] = {}
-                
-                # We can simply update the dictionary with the new activities.
-                # If there are overlapping keys (e.g., two entries for the same
-                # time slot), the later one will overwrite the earlier one.
-                # In the provided example, this doesn't happen since the schedules
-                # are non-overlapping for the same day.
-                merged_itinerary[day][time_of_day].update(activities)
-
-    return merged_itinerary
-
-
-
-def merge_country_itineraries_by_day(itinerary_data):
-    """
-    Merges a deeply nested itinerary dictionary (grouped by country ID, possibly sectioned)
-    into a single itinerary dictionary where the top-level keys are the days.
-
-    Returns:
-        dict: Sorted dictionary with "Day X" as top-level keys.
-    """
-    merged_itinerary = {}
-
-    for country_id, country_data in itinerary_data.items():
-        for section_key, section_value in country_data.items():
-            if isinstance(section_value, dict) and all(k.startswith("Day ") for k in section_value.keys()):
-                days_data = section_value  # section_value is a day-level dict
-            else:
-                days_data = {section_key: section_value}  # section_key is actually "Day X"
-
-            for day, schedule in days_data.items():
-                if day not in merged_itinerary:
-                    merged_itinerary[day] = {}
-
-                for time_of_day, slots in schedule.items():
-                    if time_of_day not in merged_itinerary[day]:
-                        merged_itinerary[day][time_of_day] = {}
-
-                    for time_range, activity in slots.items():
-                        if time_range in merged_itinerary[day][time_of_day]:
-                            # Avoid collision by appending a suffix
-                            suffix = 1
-                            new_time_range = f"{time_range} ({suffix})"
-                            while new_time_range in merged_itinerary[day][time_of_day]:
-                                suffix += 1
-                                new_time_range = f"{time_range} ({suffix})"
-                            merged_itinerary[day][time_of_day][new_time_range] = activity
-                        else:
-                            merged_itinerary[day][time_of_day][time_range] = activity
-
-    # ✅ Sort by day number: "Day 1", "Day 2", ..., "Day N"
-    sorted_itinerary = dict(
-        sorted(
-            merged_itinerary.items(),
-            key=lambda item: int(item[0].split(" ")[1]) if item[0].startswith("Day ") else float("inf")
-        )
-    )
-
-    return sorted_itinerary
 
 
 def save_nested_country_itinerary(country_itineraries, country_id, new_segment_itinerary):

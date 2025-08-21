@@ -1,59 +1,247 @@
-
 from langchain_core.runnables import RunnableConfig
 from typing import List, Optional
 from agent_prompts_schemas import ManageDayWiseItinerarySchema, PlanExperienceSchema, PastConversationContextSchema, SearchQueriesSchema, SearchQueriesSchema, ItineraryContextSchema, ExperienceContextSchema
 from utility_funcs import call_manage_day_wise_itinerary, call_plan_experience, call_suggest_experience, search_memory_fun, simplify_experiences, simplify_itinerary
-
-
-
 from langgraph.types import Send
 from typing import Annotated
 from langchain_core.tools import tool, InjectedToolCallId
 from langgraph.prebuilt import InjectedState
-from langgraph.graph import StateGraph, START, MessagesState
+from langgraph.graph import MessagesState
 from langgraph.types import Command
 
-def create_task_description_handoff_tool(
-    *, agent_name: str, description: str | None = None
-):
-    name = f"transfer_to_{agent_name}"
-    description = description or f"Ask {agent_name} for help."
+import re
+import json
+
+
+def parse_message_content(raw):
+    """
+    Parse a raw message that may be a string, list of strings, JSON, or any kind of
+    unstructured LLM response. The purpose is to extract llm_response and follow_up_queries
+    from unpredictable AI model outputs, returning a normalized dict.
+    """
+    try:
+        # --- 1. Normalize input to string ---
+        if isinstance(raw, list):
+            content = " ".join(map(str, raw))
+        else:
+            content = str(raw).strip()
+
+        # --- 2. Remove Markdown-style ```json ... ``` fences ---
+        content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE | re.MULTILINE)
+        content = re.sub(r"\s*```$", "", content, flags=re.MULTILINE)
+
+        # --- 3. Try to extract JSON substring (non-greedy match between first { and last }) ---
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+        if match:
+            json_str = match.group(0)
+            try:
+                data = json.loads(json_str)
+
+                llm_response = str(data.get("llm_response", "")).strip()
+                follow_ups = data.get("follow_up_queries", [])
+
+                # Ensure follow_ups is always a list
+                if isinstance(follow_ups, str):
+                    follow_ups = [follow_ups]
+                elif not isinstance(follow_ups, list):
+                    follow_ups = [str(follow_ups)] if follow_ups else []
+
+                return {
+                    "llm_response": llm_response or content,  # fallback to content if empty
+                    "follow_up_queries": follow_ups,
+                }
+            except json.JSONDecodeError:
+                pass  # fall through to raw text handling
+
+        # --- 4. No JSON found → treat raw text as plain response ---
+        return {
+            "llm_response": content.strip(),
+            "follow_up_queries": []
+        }
+
+    except Exception as e:
+        # --- 5. Fallback: treat everything as raw text ---
+        return {
+            "llm_response": str(raw).strip(),
+            "follow_up_queries": []
+        }
+
+
+
+
+def create_handoff_tool_sub_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
+    st_name = supervisor_name.strip().replace(" ", "_")
+    name = f"response_to_{st_name}"
+
+    @tool(name, description=description)
+    def handoff_tool(
+        # this is populated by the agent LLM
+        final_response: Annotated[
+            str,
+            "Respond to your supervisor",
+        ],
+        state: Annotated[MessagesState, InjectedState], 
+        tool_call_id: Annotated[str, InjectedToolCallId],
+    ) -> Command:
+        tool_message = {
+            "role": "tool",
+            "content": f"{sub_agent_name} successfully responded to {supervisor_name}",
+            "name": name,
+            "tool_call_id": tool_call_id,
+        }
+
+        new_sentence = "Supervisor, please present these changes to the user in accordance with your system instructions (tone, style, and persona)."
+
+        # Add two new lines (\n\n) for the space you want
+        final_response = final_response + "\n\n\n\n" + new_sentence
+
+        task_description_message = {"role": "assistant", "content": f"{sub_agent_name} response : \n\n\n {final_response }"}
+
+        return Command(  
+            goto=st_name,  
+            update={"messages": [tool_message] + [task_description_message]},  
+            graph=Command.PARENT,  
+        )
+        
+
+    return handoff_tool
+
+
+itinerary_agent_response_to_supervisor = create_handoff_tool_sub_agent(
+    supervisor_name="supervisor",
+    sub_agent_name='itinerary_agent',
+    description="response to the supervisor.",
+)
+experience_agent_response_to_supervisor = create_handoff_tool_sub_agent(
+    supervisor_name="supervisor",
+    sub_agent_name='experience_agent',
+    description="response to the supervisor.",
+)
+
+
+def create_handoff_tool_supervisor_to_exp_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
+    sbf_name = sub_agent_name.strip().replace(" ", "_")
+    name = f"assign_to_{sbf_name}"
 
     @tool(name, description=description)
     def handoff_tool(
         # this is populated by the supervisor LLM
         task_description: Annotated[
             str,
-            "Description of what the next agent should do, including all of the relevant context. And explicitly mention to always return a response",
+            " A clear, internal description of what the Experience Agent should do. Always describe the action needed (e.g., Refer to conversation context and create a new travel plan by adding [countries, regions, cities , expereinces], Add/Remove/Update [countries, regions, cities , expereinces] in the current plan). The Experience Agent neither respond nor inetract with the user. So never include instructions to interact directly with the user. The Agent must return a structured result",
         ],
         # these parameters are ignored by the LLM
         state: Annotated[MessagesState, InjectedState],
+        tool_call_id: Annotated[str, InjectedToolCallId],
     ) -> Command:
-        task_description_message = {"role": "user", "content": task_description}
-        print()
-        print()
-        print()
-        print(state)
-        print()
-        print()
-        print()
-        agent_input = {**state, "messages": [task_description_message]}
-        return Command(
-            goto=[Send(agent_name, agent_input)],
-            graph=Command.PARENT,
-        )
 
+        tool_message = {
+            "role": "tool",
+            "content": f"Task successfully assigned to {sub_agent_name}",
+            "name": name,
+            "tool_call_id": tool_call_id,
+        }
+
+        content = f"{supervisor_name} requested a task from {sub_agent_name}. Task : {task_description}"
+
+        return Command(  
+            goto=sbf_name,  
+            update={"messages": [tool_message] + [{"role": "assistant", "content": content}]},  
+            graph=Command.PARENT,  
+        )
+    
     return handoff_tool
 
-assign_to_itinerary_agent_with_description = create_task_description_handoff_tool(
-    agent_name="itinerary_agent",
+
+def create_handoff_tool_supervisor_to_itin_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
+    sbf_name = sub_agent_name.strip().replace(" ", "_")
+    name = f"assign_to_{sbf_name}"
+
+    @tool(name, description=description)
+    def handoff_tool(
+        # this is populated by the supervisor LLM
+        task_description: Annotated[
+            str,
+            " A clear, internal description of what the Itinerary Agent should do. Always describe the action needed (e.g., Refer to conversation context and create a new day wise itineray , Update the current itinerary to reflect those [ updates user wants ] changes). The Experience Agent neither respond nor inetract with the user. So never include instructions to interact directly with the user. The Agent must return a structured result",
+        ],
+        # these parameters are ignored by the LLM
+        state: Annotated[MessagesState, InjectedState],
+        tool_call_id: Annotated[str, InjectedToolCallId],
+    ) -> Command:
+
+        tool_message = {
+            "role": "tool",
+            "content": f"Task successfully assigned to {sub_agent_name}",
+            "name": name,
+            "tool_call_id": tool_call_id,
+        }
+
+        content = f"{supervisor_name} requested a task from {sub_agent_name}. Task : {task_description}"
+
+        return Command(  
+            goto=sbf_name,  
+            update={"messages": [tool_message] + [{"role": "assistant", "content": content}]},  
+            graph=Command.PARENT,  
+        )
+    
+    return handoff_tool
+
+
+
+assign_to_itinerary_agent = create_handoff_tool_supervisor_to_itin_agent(
+    supervisor_name="supervisor",
+    sub_agent_name='itinerary_agent',
+    description="assign a task to Itinerary Agent.",
 )
-assign_to_experience_agent_with_description = create_task_description_handoff_tool(
-    agent_name="experience_agent",
+assign_to_experience_agent = create_handoff_tool_supervisor_to_exp_agent(
+    supervisor_name="supervisor",
+    sub_agent_name='experience_agent',
+    description="assign a task to Experience Agent.",
 )
 
 
 
+
+@tool("get_user_plan_itinerary_status")
+def get_user_plan_itinerary_status(config: RunnableConfig):
+    """
+    Returns a natural language summary of the current user's Travel Plan and Itinerary status.
+    
+    Output (string) clearly states:
+    - Whether a travel plan exists or not
+    - Whether the travel plan can be created or updated
+    - Whether an itinerary exists or not
+    - Whether an itinerary can be created or updated
+
+    The returned message should be treated as the single source of truth 
+    for deciding if the Experience Agent or Itinerary Agent can be used.
+    """
+
+    config = config["configurable"]
+    travelplan = config['experiences'] # raw experiences object is the travelplan
+    itinerary = config['itinerary']
+
+    print(" [called]  plan itinerary status ")
+    # Case 1: No travel plan at all
+    if travelplan is None:
+        return (
+            "User currently do not have a Travel Plan. "
+            "A new Travel Plan can be created , but an Itinerary cannot be created until the Travel Plan exists."
+        )
+
+    # Case 2: Travel plan exists, but no itinerary yet
+    if travelplan is not None and itinerary is None:
+        return (
+            "User already have a Travel Plan, and it can be updated. "
+            "No Itinerary exists yet, but one can be created."
+        )
+
+    # Case 3: Travel plan exists, itinerary exists
+    if travelplan is not None and itinerary is not None:
+        return (
+            "User already have a Travel Plan, and it can be updated. "
+            "User also have a Day-wise Itinerary, which can be updated or changed as needed."
+        )
 
 
 @tool("get_plan_id_name_map")
@@ -98,7 +286,7 @@ def get_day_wise_itinerary_id_name_map(config: RunnableConfig):
     return itinerary
 
 
-@tool("get_user_profile_data", args_schema=PastConversationContextSchema)
+@tool("get_user_profile_data")
 async def get_user_profile_data(queries: List[str], config: RunnableConfig) -> str:
     """
     Retrieve user profile information using semantic search.
@@ -128,7 +316,7 @@ async def get_user_profile_data(queries: List[str], config: RunnableConfig) -> s
 
     return response
 
-@tool("internet_access", args_schema=SearchQueriesSchema)
+@tool("internet_access")
 def internet_access(queries: List[str]) -> str:
     """
     Perform internet searches for the given queries.
@@ -144,13 +332,13 @@ def internet_access(queries: List[str]) -> str:
     print(queries)
     return "Not implemented. use your knowledge"
 
-@tool("get_plan_specific_context", args_schema=ExperienceContextSchema)
+@tool("get_plan_specific_context")
 def get_plan_specific_context(
-    countries_ids: Optional[List[str]],
-    regions_ids: Optional[List[str]],
-    cities_ids: Optional[List[str]],
-    experiences_ids: Optional[List[str]],
-    config: RunnableConfig
+    config: RunnableConfig,
+    countries_ids=[],
+    regions_ids=[],
+    cities_ids=[],
+    experiences_ids=[],
 ) -> str:
     """
     Retrieves a filtered subset of current plan context dataset based on various ID lists.
@@ -334,7 +522,7 @@ def get_itinerary_specific_context(
 
     return filtered_itinerary
 
-@tool("suggest_experience", args_schema=SearchQueriesSchema)
+@tool("suggest_experience")
 async def suggest_experience(queries: List[str], config: RunnableConfig):
     """
     Suggest experiences based on broad or location-specific search queries.
@@ -353,7 +541,7 @@ async def suggest_experience(queries: List[str], config: RunnableConfig):
         str: A description of suggested experiences that match the given queries.
     """
     print("[ call ] suggest_experience")
-    print(queries)
+    #print(queries)
     config = config["configurable"]
     user_id = config['user_id']
     resposne = await call_suggest_experience(user_id, queries)
@@ -363,31 +551,31 @@ async def suggest_experience(queries: List[str], config: RunnableConfig):
 
 
 
-@tool("plan_experience", args_schema=PlanExperienceSchema)
+@tool("plan_experience")
 async def plan_experience(
-    user_preferences: Optional[List[str]],
-    considerations: Optional[List[str]],
-    add_experiences: Optional[List[str]],
-    remove_experiences_ids: Optional[List[str]],
-    add_countries: Optional[List[str]],
-    remove_countries_ids: Optional[List[str]],
-    add_regions: Optional[List[str]],
-    remove_regions_ids: Optional[List[str]],
-    add_cities: Optional[List[str]],
-    remove_cities_ids: Optional[List[str]],
-    config: RunnableConfig
+    config: RunnableConfig,
+    user_preferences=[],
+    considerations=[],
+    add_experiences=[],
+    remove_experiences_ids=[],
+    add_countries=[],
+    remove_countries_ids=[],
+    add_regions=[],
+    remove_regions_ids=[],
+    add_cities=[],
+    remove_cities_ids=[],
 ):
     """
     Update the user's trip plan by adding or removing countries, regions, cities, or experiences.
     Note that all arguments are optional and list of strings
 
     Args:
-        user_preferences : General or location-specific , positive or negative preferences.
-        considerations: Any considerations to take into account
-        add_experiences : Free-text descriptions of experiences to add.
-        remove_experiences_ids : Experiences to remove by ID.
-        add_countries : Free-text names of countries to add.
-        remove_countries_ids : Countries to remove by ID. This will also removes related regions, cities, and experiences
+        user_preferences : A list of general or location-specific , positive or negative preferences.
+        considerations:  A list of any considerations to take into account
+        add_experiences :  A list of free-text descriptions of experiences to add.
+        remove_experiences_ids :  A list of eperiences to remove by ID.
+        add_countries :  A list of free-text names of countries to add.
+        remove_countries_ids :  A list of countries to remove by ID. This will also removes related regions, cities, and experiences
         add_regions : Free-text names of regions to add .
         remove_regions_ids : Regions to remove by ID. This will also removes related  cities and experiences
         add_cities : Free-text names of cities to add .
@@ -411,16 +599,20 @@ async def plan_experience(
     remove_cities_ids = remove_cities_ids or []
     print("[ call ] plan_experience")
 
-    resposne = await call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids)
-    print("[ end ] plan_experience")
-
-    return resposne['summarized_experience_response']
+    resposne = {" An error occured"}
+    try:
+        resposne = await call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids)
+        print("[ end ] plan_experience")
+        return resposne['summarized_experience_response']
+    except:
+        return resposne
 
 
 
 @tool("manage_day_wise_itinerary", args_schema=ManageDayWiseItinerarySchema)
 async def manage_day_wise_itinerary(
     considerations: List[str],
+    user_starting_location: str,
     itinerary_country_updates: Optional[List[str]],
     itinerary_region_updates: Optional[List[str]],
     itinerary_city_updates: Optional[List[str]],
@@ -432,6 +624,7 @@ async def manage_day_wise_itinerary(
 
     Args:
         considerations (List[str]): Rules or constraints to honor when creating or updating.
+        user_starting_location (str) : user's home city or location
         itinerary_country_updates (List[str], optional): Country-level changes.
         itinerary_region_updates (List[str], optional): Region-level changes.
         itinerary_city_updates (List[str], optional): City-level changes.
@@ -444,13 +637,14 @@ async def manage_day_wise_itinerary(
     user_id = config['user_id']
 
     considerations = considerations or []
+    user_starting_location = considerations or []
     itinerary_country_updates = itinerary_country_updates or []
     itinerary_region_updates = itinerary_region_updates or []
     itinerary_city_updates = itinerary_city_updates or []
     itinerary_experience_updates = itinerary_experience_updates or []
     print("[ call ] manage_day_wise_itinerary")
 
-    response = await call_manage_day_wise_itinerary(user_id, considerations, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates)
+    response = await call_manage_day_wise_itinerary(user_id, considerations, user_starting_location, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates)
     print("[ end ] manage_day_wise_itinerary")
 
     return response['summarized_itinerary_response']

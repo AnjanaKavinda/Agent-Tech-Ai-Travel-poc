@@ -5,6 +5,9 @@ from sqlalchemy.ext.declarative import declarative_base
 import logging
 
 logger = logging.getLogger(__name__)
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
 
 # Ensure the ODBC Driver is correctly installed on your Docker image
 # For local development, you might need to install it on your host too if connecting directly.

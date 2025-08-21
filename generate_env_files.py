@@ -1,11 +1,15 @@
 import os
 
+
+
 # Define the mapping of service -> .env content
 env_data = {
     "chat-service": [
         "chat=your_api_key_here",
         "exp=your_api_key_here",
-        "itin=your_api_key_here"
+        "itin=your_api_key_here",
+        "sum=your_api_key_here",
+        "qry=your_api_key_here"
     ],
     "Mem0-service": [
         "mem0_gemini=your_api_key_here"

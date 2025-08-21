@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Union, Any
 from test_funsc import *
 import time
-
+import json
 
 # --- FastAPI Application Instance ---
 app = FastAPI(
@@ -110,6 +110,10 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
                  add_regions, remove_regions_ids,
                  add_cities, remove_cities_ids)
         
+        # Call the function to add the new fields
+        updated_sample_experience_data = add_random_experience_data(updated_sample_experience_data)
+
+
         #print(updated_sample_experience_data)
         # parse the response and consturct the  summarized_response
         summarized_response = strip_ids_and_coordinates(updated_sample_experience_data)
@@ -123,7 +127,7 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
         global_user_states[user_id] = user_state
         print("plan_experiences  call  3 ")
         
-
+        print(json.dumps(updated_sample_experience_data, indent=4))
         response = DetailedExperiencesAgentResponse(
             user_id=user_id,
             raw_response=updated_sample_experience_data,

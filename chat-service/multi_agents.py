@@ -1,30 +1,43 @@
-from typing import Optional, TypedDict, Annotated, Any
+import os
+from dotenv import load_dotenv
 
-# multi_agents.py
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langgraph.prebuilt import create_react_agent
-from langgraph_supervisor import create_supervisor
-from langgraph.graph.message import AnyMessage, add_messages
+from typing import Optional, Any, Annotated
 from typing_extensions import TypedDict
-from typing import Annotated, Optional, List
 
+from langchain_core.messages import AIMessage, RemoveMessage, HumanMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.memory import InMemorySaver
 
+from langmem.short_term import RunningSummary, summarize_messages
+
+# Load environment variables
+load_dotenv()  # loads .env
+
+# Initialize checkpointer (in production, use a separate DB)
 checkpointer = InMemorySaver()
 
-
-from agent_tools import assign_to_itinerary_agent_with_description, assign_to_experience_agent_with_description,get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, manage_day_wise_itinerary, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
-from agent_prompts_schemas import SupervisorResponse, chat_agent_prompt, experience_agent_prompt, itinerary_agent_prompt
+from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, parse_message_content, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, manage_day_wise_itinerary, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
+from agent_prompts_schemas import chat_agent_prompt, experience_agent_prompt, itinerary_agent_prompt
 from utility_funcs import add_to_memory_fun
 
+from utility_funcs import generate_follow_up_queries
 
-from dotenv import load_dotenv
-import os
-load_dotenv()  # loads .env
+
+class GraphState(TypedDict):
+    messages: Annotated[list[Any], add_messages]
+    remaining_steps: Optional[int]
+    summary: RunningSummary | None # for each suer thread running summury
+
+
+
 chat_key = os.getenv('chat')
 exp_key = os.getenv('exp')
 itin_key = os.getenv('itin')
-
+sum_key = os.getenv('sum')
 
 # -------------------------------
 #  LLM MODEL CONFIGURATION
@@ -67,6 +80,20 @@ model_itin = ChatGoogleGenerativeAI(
     timeout=None,
 
 )
+
+summarization_model= ChatGoogleGenerativeAI(
+    cache=False,
+    cached_content=None,
+    include_thoughts=False,
+    model="models/gemini-2.5-flash",
+    temperature=0.8,
+    google_api_key=sum_key,
+    max_retries=3,
+    n=1,
+    timeout=None,
+
+)
+
 # NOTE : in production , pre cach the system insturctoins for each agent model. google context cache
 # https://ai.google.dev/gemini-api/docs/caching?lang=python
 # https://python.langchain.com/api_reference/google_genai/chat_models/langchain_google_genai.chat_models.ChatGoogleGenerativeAI.html#langchain_google_genai.chat_models.ChatGoogleGenerativeAI.cached_content
@@ -74,6 +101,65 @@ model_itin = ChatGoogleGenerativeAI(
 # -------------------------------
 #  AGENT DEFINITIONS
 # -------------------------------
+
+
+max_summary_tokens = 300
+summarization_model.bind(max_tokens=max_summary_tokens)
+def summarize_model_call(state: GraphState):
+
+    state_messages = state["messages"]
+
+    # Loop backwards efficiently without reversing the list
+    for i in range(len(state_messages) - 1, -1, -1):
+        msg = state_messages[i]
+        if isinstance(msg, HumanMessage):
+            must_present_msg_id = msg.id
+
+    # Get the set of previously summarized message IDs
+    running_summary = state.get("summary")
+    summarized_ids = set()
+    if running_summary:
+        summarized_ids = running_summary.summarized_message_ids
+
+    # Filter out messages that are already summarized
+    # Create a new list with only unsummarized messages
+    unsummarized_messages = [
+        msg for msg in state["messages"] 
+        if msg.id not in summarized_ids
+    ]
+
+
+    summarization_result = summarize_messages(  
+        unsummarized_messages,
+        # IMPORTANT: Pass running summary, if any
+        running_summary=running_summary,  
+        model=summarization_model, 
+        max_tokens=500,  # This is the max token budget for the resulting list of messages after summarization. 
+        max_tokens_before_summary=500,  
+        max_summary_tokens=max_summary_tokens # how long the summry shold be
+    )
+
+
+    messeges = summarization_result.messages # this is always ture and have the meseges list to feed
+    running_summary = summarization_result.running_summary
+    to_remove = []
+    rnn_smry  = None
+
+    if running_summary:
+        rnn_smry = running_summary
+        existing_ids = {msg.id for msg in state_messages}
+        for m_id in running_summary.summarized_message_ids:
+            if m_id != must_present_msg_id and m_id in existing_ids:
+                to_remove.append(RemoveMessage(id=m_id))
+
+    # remove any previous system summary meseges and summrized mesege ids
+    # the agents gets the latest running summury + user mesege
+    state_update = {"messages": to_remove + messeges, 
+                    "summary": rnn_smry}
+
+    return state_update
+
+
 
 
 # Itinerary Agent — handles day-wise itinerary + common tools
@@ -84,10 +170,12 @@ itinerary_agent = create_react_agent(
         get_day_wise_itinerary_id_name_map,
         get_itinerary_specific_context,
         get_user_profile_data,
+        itinerary_agent_response_to_supervisor
     ],
+    pre_model_hook=None, # have a hook to remove useless messeges
     name="itinerary_agent",
     prompt=itinerary_agent_prompt,
-    debug=True
+    debug=False
 )
 
 # Experience Agent — handles experience planning + common tools
@@ -98,49 +186,58 @@ experience_agent = create_react_agent(
         get_plan_id_name_map,
         get_plan_specific_context,
         get_user_profile_data,
+        experience_agent_response_to_supervisor
     ],
+    pre_model_hook=None, # have a hook to remove useless messeges
     name="experience_agent",
     prompt=experience_agent_prompt,
-    debug=True
+    debug=False
 )
 # -------------------------------
 #  SUPERVISOR SETUP
 # -------------------------------
-class State(TypedDict):
-    messages: Annotated[list[Any], add_messages]
-    remaining_steps: Optional[int]
-    structured_response: SupervisorResponse  # Could make a TypedDict if needed
 
 
 # Chat/ supervisor Agent — has internet access + all common tools
-supervisor = create_supervisor(
-    agents=[itinerary_agent, experience_agent],
+supervisor = create_react_agent(
     model=model_chat,
     prompt=chat_agent_prompt,
     tools=[
         internet_access,
         suggest_experience,
         get_user_profile_data,
+        get_user_plan_itinerary_status,
         get_day_wise_itinerary_id_name_map,
         get_itinerary_specific_context,
         get_plan_id_name_map,
         get_plan_specific_context,
-        assign_to_experience_agent_with_description,
-        assign_to_itinerary_agent_with_description
+        assign_to_experience_agent,
+        assign_to_itinerary_agent
     ],
-    state_schema=State,
-    response_format=SupervisorResponse,
-    parallel_tool_calls=False,
-    output_mode="last_message",
-    supervisor_name="travel_assistant_supervisor",
-    add_handoff_back_messages=None
+    name="supervisor",
+    state_schema=GraphState,
+    debug=False
 )
+
+
 # NOTE : LLM post-processing
 # Structured output requires an additional call to the LLM to format the response according to the schema.
 
 
 # Compile into an app
-app = supervisor.compile(checkpointer=checkpointer)
+app = (
+    StateGraph(GraphState)
+    .add_node(summarize_model_call)
+    .add_node(supervisor)
+    .add_node(experience_agent)
+    .add_node(itinerary_agent)
+    .add_edge(START, "summarize_model_call")
+    .add_edge("summarize_model_call", "supervisor")
+    .add_edge("experience_agent", "supervisor")
+    .add_edge("itinerary_agent", "supervisor")
+    .compile(checkpointer=checkpointer)
+)
+
 
 # -------------------------------
 # 4. INVOKE FUNCTION
@@ -167,12 +264,18 @@ async def invoke_agent(message, config_for_this_user):
         },
         config={"configurable": config_for_this_user},
     )
+
+
     print("got final response")
     #print(response)
-    structured_response = response['structured_response'] # retuurned structured_response is a object of SupervisorResponse class
-    raw_llm_response = structured_response.llm_response
-    prompt_list = structured_response.follow_up_queries
+    raw_llm_response = response['messages'][-1].content
 
+    # NOTE in production , use real user prodile data fetched from database
+    prompt_list = generate_follow_up_queries(
+        message,
+        last_reply=raw_llm_response,
+        user_profile="Prefers calm, natural, and relaxing places. Interested in nature, scenic views, and wellness activities."
+    )
 
     # save the thread histry
     await add_to_memory_fun(raw_llm_response, message, config_for_this_user['user_id'], config_for_this_user['thread_id'])

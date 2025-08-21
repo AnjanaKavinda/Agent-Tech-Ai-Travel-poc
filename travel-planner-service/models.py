@@ -43,6 +43,7 @@ class PlanExperienceMicroserviceResponse(BaseModel):
 # ---------------------------
 class ManageDayWiseItineraryRequest(BaseModel):
     user_id: str
+    user_starting_location: str
     considerations: List[str]
     itinerary_country_updates: Optional[List[str]]
     itinerary_region_updates: Optional[List[str]]

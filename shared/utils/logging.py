@@ -1,6 +1,9 @@
 # shared/utils/logging.py
 import logging
 import os
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
 
 def setup_logging(service_name: str):
     log_level_str = os.getenv("LOG_LEVEL", "INFO").upper()

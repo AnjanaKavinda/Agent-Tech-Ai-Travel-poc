@@ -1,8 +1,8 @@
 
 import json
-# Import Google Gemini SDK
-from google import genai
-from google.genai import types
+import random
+
+
 
 from dotenv import load_dotenv
 import os
@@ -10,6 +10,10 @@ load_dotenv()  # loads .env
 exp_generate = os.getenv('exp_generate')
 exp_suggeet = os.getenv('exp_suggeet')
 
+
+# Import Google Gemini SDK
+from google import genai
+from google.genai import types
 client_geenrae = genai.Client(api_key=exp_generate)
 client_suggeet = genai.Client(api_key=exp_suggeet)
 
@@ -32,13 +36,17 @@ You are a structured JSON data generator and updater for a nested travel experie
 - remove_cities_ids (list[str], optional) → City IDs to remove entirely (including experiences).
 
 ## Rules
+### Real-World Data Requirement
+- All generated or updated data must reflect **real-world locations and experiences** based on the last known knowledge. Invented places, cities, or experiences are only allowed if explicitly added via input parameters.
+- Use plausible coordinates for each location and experience based on real-world data.
+
+
 ### Generation Mode (sample_experience_data is empty)
 1. If `add_countries` is provided, generate ONLY those countries (with regions, cities, and experiences). Do not invent or include additional countries unless explicitly listed.  
 2. If `add_countries` is empty, generate a diverse dataset with at least 2 countries, each with multiple regions and cities, plus national and regional experiences.  
 3. Apply `user_preferences` and `considerations` when deciding which places and experiences to include.  
 4. Use plausible coordinates for each location and experience.  
 5. IDs must follow a consistent pattern: `country_XX`, `region_XX`, `city_XX`, `exp_XX`.  
-
 
 ### Update Mode (sample_experience_data is not empty)
 1. **Removal Phase (in this order)**:
@@ -52,6 +60,7 @@ You are a structured JSON data generator and updater for a nested travel experie
 - Add new cities from `add_cities`
 - Add new experiences from `add_experiences`
 3. Apply `user_preferences` and `considerations` to guide what to add, remove, or adjust.
+
 
 ## Data Structure
 [
@@ -136,8 +145,9 @@ def run_llm_test(sample_experience_data, user_preferences, considerations,
                     )
                 )
 
-        #print(response)
-        response = json.loads(response.text)
+        raw_response = response.candidates[0].content.parts[0].text
+        response = json.loads(raw_response)
+
 
 
         return response
@@ -212,7 +222,53 @@ def strip_ids_and_coordinates(data):
     return cleaned_data
 
 
+# A list of image URLs to use for the experiences
+image_urls = [
+    "https://placehold.co/600x400/FF5733/FFFFFF?text=Image+1",
+    "https://placehold.co/600x400/33FF57/FFFFFF?text=Image+2",
+    "https://placehold.co/600x400/3357FF/FFFFFF?text=Image+3",
+    "https://placehold.co/600x400/FF33A1/FFFFFF?text=Image+4",
+    "https://placehold.co/600x400/A1FF33/FFFFFF?text=Image+5",
+    "https://placehold.co/600x400/5733FF/FFFFFF?text=Image+6",
+]
+def add_random_experience_data(data):
+    """
+    Adds 'ratings', 'operating_hours', and 'images' with random data to all experiences.
 
+    Args:
+        data (list): The list of country dictionaries.
+    """
+    days_of_week = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+    operating_hours = {day: "9.00 am - 5.00 pm" for day in days_of_week}
+    
+    for country in data:
+        # Update national experiences
+        for national_exp in country.get("nationalExperiences", []):
+            national_exp.update({
+                "ratings": round(random.uniform(3.5, 5.0), 1),
+                "operating_hours": operating_hours,
+                "images": random.sample(image_urls, random.randint(1, 3))
+            })
+
+        for region in country.get("regions", []):
+            # Update regional experiences
+            for regional_exp in region.get("regionalExperiences", []):
+                regional_exp.update({
+                    "ratings": round(random.uniform(3.5, 5.0), 1),
+                    "operating_hours": operating_hours,
+                    "images": random.sample(image_urls, random.randint(1, 3))
+                })
+
+            # Update city experiences
+            for city in region.get("cities", []):
+                for city_exp in city.get("experiences", []):
+                    city_exp.update({
+                        "ratings": round(random.uniform(3.5, 5.0), 1),
+                        "operating_hours": operating_hours,
+                        "images": random.sample(image_urls, random.randint(1, 3))
+                    })
+
+    return data
 
 SYSTME_INST = """
 You are a travel domain assistant specializing in suggesting experiences, points of interest (POIs), activities, landmarks, attractions, and things to do.  
@@ -221,6 +277,10 @@ Your task: Given one or more user queries, generate a JSON object (dictionary) w
 
 - **Keys**: The names of recommended experiences or locations (concise and unique).
 - **Values**: A short, informative description (1–3 sentences) explaining what the experience is, why it’s worth visiting, or what makes it unique.
+
+## Real-World Accuracy Requirement
+- All recommendations must reflect **real-world locations, experiences, or attractions** based on the last known knowledge. Do **not** invent locations, attractions, or experiences.  
+- Use specific, factual details about features, history, cultural significance, or atmosphere.  
 
 REQUIREMENTS:
 - Output **only valid JSON**, no extra commentary or formatting.
@@ -257,6 +317,7 @@ If multiple queries are provided, merge results into a single dictionary without
 """
 
 
+
 def sugget_llm_test(queries):
 
 
@@ -273,8 +334,9 @@ def sugget_llm_test(queries):
                     )
                 )
 
-        #print(response)
-        response = json.loads(response.text)
+        if response.candidates:
+            raw_response = response.candidates[0].content.parts[0].text
+            response = json.loads(raw_response)
 
 
         return response

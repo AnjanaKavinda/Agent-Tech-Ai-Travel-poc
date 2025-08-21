@@ -1,4 +1,16 @@
+import os
+from dotenv import load_dotenv
+
 import aiohttp
+import json
+from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
+
+from google.genai import types
+from google import genai
+load_dotenv()
+qry_key = os.getenv('qry')
+client_qry = genai.Client(api_key=qry_key)
+
 
 MEMO_BASE_URL = "http://0.0.0.0:8009"
 async def add_to_memory_fun(model_response: str, user_response: str, user_id, thread_id: str):
@@ -14,7 +26,8 @@ async def add_to_memory_fun(model_response: str, user_response: str, user_id, th
         Dict[str, Any]: A dictionary containing the API's response.
     """
     print(" add_to_memory  [call]")
-
+    print( " PLACEHOLDE ACTIVATED> REMOVE THIS LATER !!!!!!!!!!!")
+    return None
     endpoint = f"{MEMO_BASE_URL}/add_to_memory"
     payload = {
         "model_response": model_response,
@@ -52,6 +65,10 @@ async def search_memory_fun(queries, user_id, thread_id):
         "user_id": user_id,
         "thread_id": thread_id
     }
+
+    print( " PLACEHOLDE ACTIVATED> REMOVE THIS LATER !!!!!!!!!!!")
+    return {" The Database simply dont ahve enough user data to decide. "}
+    return None
 
     async with aiohttp.ClientSession() as session:
         try:
@@ -93,6 +110,58 @@ def connect_database_and_get_a_thread_id():
 def populate_config_for_this_user(user_id, config_for_this_user):
     # Dummy implementation, replace with real logic
     return config_for_this_user
+
+
+
+
+
+def generate_follow_up_queries(user_messge, last_reply, user_profile):
+    """
+    Generate exactly 4 follow-up queries based on the supervisor's last reply
+    and the user's travel-related profile/preferences.
+
+    Args:
+        last_reply (str): The last reply from the supervisor agent
+        user_profile (str): User's travel profile/preferences/personality
+    
+    Returns:
+        List[str]: A list of exactly 4 follow-up queries
+    """
+
+
+    # Format the user input
+    input_message = {
+        'role': 'user',
+        'parts': [{
+            'text': (
+                f"user_query: {user_messge}\n"
+                f"assistant_response: {last_reply}\n"
+                f"user profile data: {user_profile}"
+            )
+        }]
+    }
+
+    try:
+        response = client_qry.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=input_message,
+            config=dict(
+                system_instruction=query_generte_system_instructions,
+                response_mime_type="application/json",
+                response_schema=FollowUpQueryList
+            )
+        )
+
+        if response.candidates:
+            raw_response = response.candidates[0].content.parts[0].text
+            parsed = json.loads(raw_response)
+            return parsed.get("follow_up_queries", [])
+
+    except Exception as e:
+        print("Error generating follow-up queries:", e)
+
+    return []
+
 
 
 def simplify_experiences(experience_data):
@@ -232,9 +301,10 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
             return await response.json()
 
 
-async def call_manage_day_wise_itinerary(user_id, considerations, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates):
+async def call_manage_day_wise_itinerary(user_id, considerations, user_starting_location, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates):
     payload = {
         "user_id": user_id,
+        "user_starting_location": user_starting_location,
         "considerations": considerations,
         "itinerary_country_updates": itinerary_country_updates,
         "itinerary_region_updates": itinerary_region_updates,

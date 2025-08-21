@@ -22,6 +22,10 @@ except ImportError:
 setup_logging()
 logger = logging.getLogger(__name__)
 
+########################################################
+# 🚧 THIS IS A PLACEHOLDER CODE. TO BE IMPLEMENTED 🚧 #
+########################################################
+
 app = FastAPI()
 
 # Configuration from environment variables

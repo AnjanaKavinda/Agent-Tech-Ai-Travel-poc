@@ -1,7 +1,8 @@
 fastapi
-uvicorn
-httpx # To communicate with travel-planner-service
-python-jose[cryptography] 
-pydantic 
-passlib[bcrypt]
+uvicorn[standard]
+langchain
+langgraph
+langchain-google-genai
+aiohttp
+langgraph-supervisor
 google-genai
