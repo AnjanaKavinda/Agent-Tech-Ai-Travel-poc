@@ -1,15 +1,18 @@
 import os
 from dotenv import load_dotenv
-
+load_dotenv()
+qry_key = os.getenv('qry')
 import aiohttp
 import json
 from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
 
-from google.genai import types
-from google import genai
-load_dotenv()
-qry_key = os.getenv('qry')
-client_qry = genai.Client(api_key=qry_key)
+#from google.genai import types
+#from google import genai
+#client_qry = genai.Client(api_key=qry_key)
+
+from my_gemini_client import GeminiClient, types
+
+client_qry = GeminiClient(api_key=qry_key)
 
 
 MEMO_BASE_URL = "http://0.0.0.0:8009"
@@ -142,26 +145,29 @@ def generate_follow_up_queries(user_messge, last_reply, user_profile):
     }
 
     try:
-        response = client_qry.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=input_message,
-            config=dict(
-                system_instruction=query_generte_system_instructions,
-                response_mime_type="application/json",
-                response_schema=FollowUpQueryList
-            )
-        )
 
+        response = client_qry.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=input_message,
+                    config=types.GenerateContentConfig(
+                        system_instruction=query_generte_system_instructions,
+                        response_mime_type="application/json",
+                        response_schema=FollowUpQueryList
+                    )
+                )
+        
         if response.candidates:
             raw_response = response.candidates[0].content.parts[0].text
             parsed = json.loads(raw_response)
-            return parsed.get("follow_up_queries", [])
+            print(' RMEMEBR TP REMOVE THIS')
+            print(parsed)
+            return parsed
+            #return parsed.get("follow_up_queries", [])
 
     except Exception as e:
         print("Error generating follow-up queries:", e)
 
     return []
-
 
 
 def simplify_experiences(experience_data):
@@ -197,9 +203,7 @@ def simplify_experiences(experience_data):
             simplified_region = {
                 "region_id": region["id"],
                 "region_name": region.get("name", ""),
-                "cities": [],
-                "regional_experiences": []
-            }
+                "cities": []            }
 
             for city in region.get("cities", []):
                 simplified_city = {
@@ -214,58 +218,54 @@ def simplify_experiences(experience_data):
                     })
                 simplified_region["cities"].append(simplified_city)
 
-            for exp in region.get("regionalExperiences", []):
-                simplified_region["regional_experiences"].append({
-                    "experience_id": exp["id"],
-                    "experience_name": exp.get("name", "")
-                })
-
             simplified_country["regions"].append(simplified_region)
-
-        simplified_country["national_experiences"] = [
-            {
-                "experience_id": exp["id"],
-                "experience_name": exp.get("name", "")
-            }
-            for exp in country.get("nationalExperiences", [])
-        ]
 
         simplified_data.append(simplified_country)
 
     return simplified_data
 
 
-
-def simplify_itinerary(itinerary):
+def simplify_itinerary(itinerary_dict):
     """
-    Convert itinerary dict into a list of day summaries with trimmed timeslot details.
-    Keeps:
-      - day name ("Day 1", "Day 2", etc.)
-      - day_id
-      - timeslot_id, title, city_id, country_id, region_id, experience_ids.
-    """
-    simple_itinerary = []
+    Simplifies an itinerary dictionary by extracting key IDs and experience IDs.
 
-    for day_name, day_data in itinerary.items():
-        day_entry = {
-            "name": day_name,
-            "id": day_data["day_id"],
-            "timeslots": []
+    Args:
+        itinerary_dict (dict): The original itinerary dictionary.
+
+    Returns:
+        dict: A simplified version of the itinerary.
+    """
+    simplified_itinerary = {}
+
+    # Iterate through each day in the provided itinerary
+    for day_key, day_info in itinerary_dict.items():
+        # Create a new entry for the day in the simplified dictionary
+        simplified_itinerary[day_key] = {
+            "day_id": day_info.get("day_id"),
+            "blocks": []
         }
+        
+        # Iterate through each block of the current day
+        for block in day_info.get("blocks", []):
+            # Extract only the experience IDs that start with 'exp_'
+            experience_ids = [
+                exp_id for exp_id in block.get("experiences_time_allocation", {}).keys()
+                if exp_id.startswith("exp_")
+            ]
+            
+            # Create a dictionary with only the required block information
+            simplified_block = {
+                "block_id": block.get("block_id"),
+                "city_id": block.get("city_id"),
+                "region_id": block.get("region_id"),
+                "country_id": block.get("country_id"),
+                "experience_ids": experience_ids
+            }
+            # Append the simplified block to the list for the current day
+            simplified_itinerary[day_key]["blocks"].append(simplified_block)
 
-        for ts in day_data.get("timeslots", []):
-            day_entry["timeslots"].append({
-                "timeslot_id": ts["timeslot_id"],
-                "title": ts.get("title", ""),
-                "city_id": ts["city_id"],
-                "country_id": ts["country_id"],
-                "region_id": ts["region_id"],
-                "experience_ids": ts.get("experience_ids", [])
-            })
+    return simplified_itinerary
 
-        simple_itinerary.append(day_entry)
-
-    return simple_itinerary
 
 
 

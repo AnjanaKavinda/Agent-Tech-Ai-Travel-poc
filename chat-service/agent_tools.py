@@ -250,7 +250,9 @@ def get_plan_id_name_map(config: RunnableConfig):
     Retrieve IDs and names of countries, cities, regions, and experiences in the user's current trip plan.
 
     Returns:
-        str: Mapping of IDs to names for all itinerary elements in the user's plan.
+        dict:
+            - If a plan exists: A mapping of element IDs to their names.
+            - If no plan is found: An empty dictionary.
     """
     print("[ called ] get_plan_id_name_map")
     config = config["configurable"]
@@ -271,9 +273,10 @@ def get_day_wise_itinerary_id_name_map(config: RunnableConfig):
 
     This includes days, times, countries, cities, regions, and experiences.
 
-
     Returns:
-        str: Mapping of IDs to names for all elements in the itinerary.
+        dict:
+            - If an itinerary exists: A mapping of element IDs to their names.
+            - If no itinerary is found: An empty dictionary.
     """
     print("[ called ] get_day_wise_itinerary_id_name_map")
 
@@ -332,6 +335,8 @@ def internet_access(queries: List[str]) -> str:
     print(queries)
     return "Not implemented. use your knowledge"
 
+
+
 @tool("get_plan_specific_context")
 def get_plan_specific_context(
     config: RunnableConfig,
@@ -343,8 +348,8 @@ def get_plan_specific_context(
     """
     Retrieves a filtered subset of current plan context dataset based on various ID lists.
 
-    This function uses **OR-style matching**:  
-    If a country, region, city, or experience matches *any* of the provided filter lists,  
+    This function uses **OR-style matching**:
+    If a country, region, city, or experience matches *any* of the provided filter lists,
     it (and its parent hierarchy) will be included in the result.
 
     Args:
@@ -369,10 +374,9 @@ def get_plan_specific_context(
         - Empty lists mean “no filter” for that category.
     """
     config = config["configurable"]
-    experiences= config['experiences']
-    
-    print("[ called ] get_plan_specific_context")
+    experiences = config['experiences']
 
+    print("[ called ] get_plan_specific_context")
 
     countries_ids = countries_ids or []
     regions_ids = regions_ids or []
@@ -383,41 +387,31 @@ def get_plan_specific_context(
 
     for country in experiences:
         include_country = country["id"] in countries_ids
-        new_country = {**country, "regions": [], "nationalExperiences": []}
-
-        # Always check national-level experiences
-        for exp in country.get("nationalExperiences", []):
-            if include_country or exp["id"] in experiences_ids:
-                new_country["nationalExperiences"].append(exp)
+        new_country = {**country, "regions": []}
+        
 
         for region in country.get("regions", []):
             include_region = include_country or (region["id"] in regions_ids)
-            new_region = {**region, "cities": [], "regionalExperiences": []}
-
-            # Check regional experiences
-            for exp in region.get("regionalExperiences", []):
-                if include_region or exp["id"] in experiences_ids:
-                    new_region["regionalExperiences"].append(exp)
+            new_region = {**region, "cities": []}
+            
 
             for city in region.get("cities", []):
                 include_city = include_region or (city["id"] in cities_ids)
                 new_city = {**city, "experiences": []}
 
-                # Check city experiences
                 for exp in city.get("experiences", []):
                     if include_city or exp["id"] in experiences_ids:
                         new_city["experiences"].append(exp)
 
-                # Only add city if it has matching experiences
                 if new_city["experiences"]:
                     new_region["cities"].append(new_city)
 
-            # Only add region if it has matching cities or regional experiences
-            if new_region["cities"] or new_region["regionalExperiences"]:
+            # In the new data structure, only check for cities
+            if new_region["cities"]:
                 new_country["regions"].append(new_region)
 
-        # Only add country if it has matching regions or national experiences
-        if new_country["regions"] or new_country["nationalExperiences"]:
+        # In the new data structure, only check for regions
+        if new_country["regions"]:
             filtered_result.append(new_country)
 
     print("[ end ] get_plan_specific_context")
@@ -425,102 +419,108 @@ def get_plan_specific_context(
     return filtered_result
 
 
-@tool("get_itinerary_specific_context", args_schema=ItineraryContextSchema)
+@tool("get_itinerary_specific_context")
 def get_itinerary_specific_context(
-    days_ids: Optional[List[str]],
-    time_ids: Optional[List[str]],
-    countries_ids: Optional[List[str]],
-    regions_ids: Optional[List[str]],
-    cities_ids: Optional[List[str]],
-    experiences_ids: Optional[List[str]],
-    config: RunnableConfig
+    config: RunnableConfig,
+    days_ids= [],
+    block_ids= [],
+    countries_ids= [],
+    regions_ids= [],
+    cities_ids= [],
+    experiences_ids= []
 ):
     """
     Retrieves a filtered subset of an itinerary dataset based on various ID lists.
 
-    This function uses **OR-style matching**, meaning a timeslot is included if it matches
+    This function uses **OR-style matching**, meaning a block is included if it matches
     any of the provided filter lists. It is designed to preserve the top-level day structure
-    while only including the relevant timeslots.
+    while only including the relevant blocks.
 
     Args:
+        config (dict): The configuration dictionary containing the itinerary.
         days_ids (list[str], optional):
-            Day IDs for which all timeslots should be returned.
-        time_ids (list[str], optional):
-            Timeslot IDs to return.
+            Day IDs for which all blocks should be returned.
+        block_ids (list[str], optional):
+            Block IDs to return.
         countries_ids (list[str], optional):
-            Any timeslot with a `country_id` in this list is returned.
+            Any block with a `country_id` in this list is returned.
         regions_ids (list[str], optional):
-            Any timeslot with a `region_id` in this list is returned.
+            Any block with a `region_id` in this list is returned.
         cities_ids (list[str], optional):
-            Any timeslot with a `city_id` in this list is returned.
+            Any block with a `city_id` in this list is returned.
         experiences_ids (list[str], optional):
-            Any timeslot containing any of these `experience_ids` is returned.
+            Any block containing any of these `experience_ids` is returned.
 
     Returns:
         dict: Filtered itinerary data, maintaining the same structure but
-        only containing matching days/timeslots.
+        only containing matching days/blocks.
 
     Notes:
         - The top-level "Day" structure is preserved so the caller knows
-          which day each timeslot belongs to.
-        - OR-style logic avoids unintentionally excluding relevant timeslots
+          which day each block belongs to.
+        - OR-style logic avoids unintentionally excluding relevant blocks
           when multiple filters are passed.
         - No deduplication is performed within a day because grouping naturally
           happens by day.
     """
     print("[ call ] get_itinerary_context")
-    
-
     config = config["configurable"]
     itinerary = config['itinerary']
 
     # Ensure filters are lists (avoids NoneType errors during "in" checks)
     days_ids = days_ids or []
-    time_ids = time_ids or []
+    block_ids = block_ids or []
     countries_ids = countries_ids or []
     regions_ids = regions_ids or []
     cities_ids = cities_ids or []
     experiences_ids = experiences_ids or []
 
-    filters_provided = any([days_ids, time_ids, countries_ids, regions_ids, cities_ids, experiences_ids])
+    filters_provided = any([days_ids, block_ids, countries_ids, regions_ids, cities_ids, experiences_ids])
     filtered_itinerary = {}
+
+    if not filters_provided:
+        print("[ end ] get_itinerary_context")
+        return itinerary
 
     for day_name, day_data in itinerary.items():
         include_whole_day = days_ids and day_data["day_id"] in days_ids
 
-        matching_timeslots_dict = {}  # timeslot_id -> timeslot
+        matching_blocks = []
 
-        for ts in day_data.get("timeslots", []):
+        for block in day_data.get("blocks", []):
             matches = False
+            
+            # Extract experience IDs from the experiences_time_allocation dict keys
+            block_experiences_ids = list(block.get("experiences_time_allocation", {}).keys())
 
             if include_whole_day:
                 matches = True
-            if time_ids and ts["timeslot_id"] in time_ids:
+            if block_ids and block["block_id"] in block_ids:
                 matches = True
-            if countries_ids and ts["country_id"] in countries_ids:
+            if countries_ids and block.get("country_id") in countries_ids:
                 matches = True
-            if regions_ids and ts["region_id"] in regions_ids:
+            if regions_ids and block.get("region_id") in regions_ids:
                 matches = True
-            if cities_ids and ts["city_id"] in cities_ids:
+            if cities_ids and block.get("city_id") in cities_ids:
                 matches = True
-            if experiences_ids and any(eid in experiences_ids for eid in ts.get("experience_ids", [])):
+            if experiences_ids and any(eid in experiences_ids for eid in block_experiences_ids):
                 matches = True
 
             if matches:
-                matching_timeslots_dict[ts["timeslot_id"]] = ts  # dedup by ID
+                matching_blocks.append(block)
 
-        if matching_timeslots_dict:
+        if matching_blocks:
             filtered_itinerary[day_name] = {
                 "day_id": day_data["day_id"],
-                "timeslots": list(matching_timeslots_dict.values())
+                "title": day_data.get("title"),
+                "description": day_data.get("description"),
+                "blocks": matching_blocks,
+                
             }
 
-    if not filters_provided:
-        return itinerary
-
     print("[ end ] get_itinerary_context")
-
     return filtered_itinerary
+
 
 @tool("suggest_experience")
 async def suggest_experience(queries: List[str], config: RunnableConfig):
@@ -609,26 +609,50 @@ async def plan_experience(
 
 
 
-@tool("manage_day_wise_itinerary", args_schema=ManageDayWiseItinerarySchema)
+@tool("manage_day_wise_itinerary")
 async def manage_day_wise_itinerary(
-    considerations: List[str],
-    user_starting_location: str,
-    itinerary_country_updates: Optional[List[str]],
-    itinerary_region_updates: Optional[List[str]],
-    itinerary_city_updates: Optional[List[str]],
-    itinerary_experience_updates: Optional[List[str]],
-    config: RunnableConfig
+    config: RunnableConfig,
+    considerations=[],
+    user_starting_locations=[],
+    itinerary_country_updates=[],
+    itinerary_region_updates=[],
+    itinerary_city_updates=[],
+    itinerary_experience_updates=[],
 ):
     """
     Create or update a day-wise itinerary for the user.
+    Note that all arguments are optional and list of strings
 
     Args:
-        considerations (List[str]): Rules or constraints to honor when creating or updating.
-        user_starting_location (str) : user's home city or location
-        itinerary_country_updates (List[str], optional): Country-level changes.
-        itinerary_region_updates (List[str], optional): Region-level changes.
-        itinerary_city_updates (List[str], optional): City-level changes.
-        itinerary_experience_updates (List[str], optional): Experience-level changes.
+        considerations (List[str], optional):
+            General rules, preferences, or constraints to be honored
+            while creating or updating the itinerary 
+            (e.g., " use public transport for inner city travel", "avoid night travel", "budget-friendly").
+        
+        user_starting_locations (List[str], optional):
+            Possible starting locations for the user, such as the home city,
+            airport hub.
+        
+        itinerary_country_updates (List[str], optional):
+            Country-level modifications for the existing itinerary.
+            Examples include reordering countries, adjusting time and days spent
+            in a country, or specifying sequence (which country comes after which).
+            Does NOT include adding or removing countries.
+        
+        itinerary_region_updates (List[str], optional):
+            Region-level modifications within countries of the existing itinerary.
+            Examples include reordering regions, adjusting duration, or sequence
+            of visits. Does NOT include adding or removing regions.
+        
+        itinerary_city_updates (List[str], optional):
+            City-level modifications within the itinerary.
+            Examples include reordering cities, changing time allocation,
+            or specifying visit sequences. Does NOT include adding or removing cities.
+        
+        itinerary_experience_updates (List[str], optional):
+            Experience-level modifications within cities or regions.
+            Examples include reordering experiences, adjusting duration,
+            or sequencing experiences. Does NOT include adding or removing experiences.
 
     Returns:
         str: Summary of updates applied to the itinerary.
@@ -637,7 +661,7 @@ async def manage_day_wise_itinerary(
     user_id = config['user_id']
 
     considerations = considerations or []
-    user_starting_location = considerations or []
+    user_starting_location = user_starting_locations or []
     itinerary_country_updates = itinerary_country_updates or []
     itinerary_region_updates = itinerary_region_updates or []
     itinerary_city_updates = itinerary_city_updates or []

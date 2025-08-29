@@ -1,7 +1,9 @@
 
 import json
 import random
-
+import aiohttp
+import asyncio
+import json
 
 
 from dotenv import load_dotenv
@@ -10,6 +12,7 @@ load_dotenv()  # loads .env
 exp_generate = os.getenv('exp_generate')
 exp_suggeet = os.getenv('exp_suggeet')
 
+google_map_api = os.getenv('google_map_api')
 
 # Import Google Gemini SDK
 from google import genai
@@ -17,8 +20,18 @@ from google.genai import types
 client_geenrae = genai.Client(api_key=exp_generate)
 client_suggeet = genai.Client(api_key=exp_suggeet)
 
+API_KEY = "google_map_api"
+BASE_URL = "https://places.googleapis.com/v1/places:searchText"
 
-
+FIELD_MASK = (
+    "places.id,"
+    "places.displayName,"
+    "places.formattedAddress,"
+    "places.googleMapsUri,"
+    "places.location,"
+    "places.rating,"
+    "places.userRatingCount"
+)
 SYSTEM_PROMPT = """
 You are a structured JSON data generator and updater for a nested travel experiences dataset.
 
@@ -37,16 +50,36 @@ You are a structured JSON data generator and updater for a nested travel experie
 
 ## Rules
 ### Real-World Data Requirement
-- All generated or updated data must reflect **real-world locations and experiences** based on the last known knowledge. Invented places, cities, or experiences are only allowed if explicitly added via input parameters.
+- All generated or updated data must reflect **real-world locations and experiences** based on the last known knowledge. Never invent places, cities, or experiences.
 - Use plausible coordinates for each location and experience based on real-world data.
 
+### Experience Field Rules
+Each experience must include:
+- **operation_hours (string)** → Free-text description of opening hours, days, or seasonal availability. Examples:
+  - "Daily 9:00 AM – 6:00 PM"
+  - "Closed Mondays, open Tue–Sun 10:00–17:00"
+  - "Seasonal: open June–September only"
+  - "Tours depart at sunrise"
+- **time_bound (boolean)**:
+  - true → Activity is tied to specific times, seasons, or schedules (e.g., festivals, sunrise tours, seasonal diving).
+  - false → Activity available year-round or flexibly within operating hours.
+- **fixed_location (boolean)**:
+  - true → Experience is at a single fixed place (e.g., landmarks, museums, classes).
+  - false → Experience is mobile or not tied to a single location (e.g., safaris, balloon rides, surfing).
 
-### Generation Mode (sample_experience_data is empty)
-1. If `add_countries` is provided, generate ONLY those countries (with regions, cities, and experiences). Do not invent or include additional countries unless explicitly listed.  
-2. If `add_countries` is empty, generate a diverse dataset with at least 2 countries, each with multiple regions and cities, plus national and regional experiences.  
-3. Apply `user_preferences` and `considerations` when deciding which places and experiences to include.  
-4. Use plausible coordinates for each location and experience.  
-5. IDs must follow a consistent pattern: `country_XX`, `region_XX`, `city_XX`, `exp_XX`.  
+  
+---
+
+### Generation Mode (when `sample_experience_data` is empty)
+- If `add_countries` is provided → generate ONLY those countries (with regions, cities, and experiences). Do not include other countries.  
+- If `add_countries` is empty → generate a diverse dataset with at least 2 countries, each with multiple regions, cities, and experiences.  
+- Use `add_regions`, `add_cities`, and `add_experiences` as seed data under the generated structure.  
+- Apply `user_preferences` and `considerations` strictly when selecting experiences.  
+- Assign plausible coordinates to all locations and experiences.  
+- IDs must follow a consistent pattern: `country_XX`, `region_XX`, `city_XX`, `exp_XX`.  
+
+---
+
 
 ### Update Mode (sample_experience_data is not empty)
 1. **Removal Phase (in this order)**:
@@ -61,47 +94,37 @@ You are a structured JSON data generator and updater for a nested travel experie
 - Add new experiences from `add_experiences`
 3. Apply `user_preferences` and `considerations` to guide what to add, remove, or adjust.
 
+---
 
 ## Data Structure
 [
-{
-    "id": "country_01",
-    "name": "United States",
-    "regions": [
     {
-        "id": "region_01",
-        "name": "California",
-        "cities": [
+        "id": "country_01",
+        "name": "United States",
+        "regions": [
         {
-            "id": "city_01",
-            "name": "Los Angeles",
-            "coordinates": [34.0522, -118.2437],
-            "experiences": [
+            "id": "region_01",
+            "name": "California",
+            "cities": [
             {
-                "id": "exp_01",
-                "name": "Hollywood Sign",
-                "coordinates": [34.1341, -118.3215]
+                "id": "city_01",
+                "name": "Los Angeles",
+                "coordinates": [34.0522, -118.2437],
+                "experiences": [
+                {
+                    "id": "exp_01",
+                    "name": "Hollywood Sign",
+                    "coordinates": [34.1341, -118.3215],
+                    "operation_hours": "Daily 6:00 AM – 8:00 PM",
+                    "time_bound": false,
+                    "fixed_location": true
+                }
+                ]
             }
             ]
         }
-        ],
-        "regionalExperiences": [
-        {
-            "id": "exp_10",
-            "name": "Pacific Coast Highway",
-            "coordinates": [35.0, -120.0]
-        }
         ]
     }
-    ],
-    "nationalExperiences": [
-    {
-        "id": "exp_20",
-        "name": "Yellowstone National Park",
-        "coordinates": [44.428, -110.5885]
-    }
-    ]
-}
 ]
 
 ## Output
@@ -109,6 +132,173 @@ You are a structured JSON data generator and updater for a nested travel experie
 - Ensure IDs remain unique and consistent.
 - Ensure JSON has no trailing commas.
 """
+
+
+def find_fixed_location_experiences(experiences_data):
+    """
+    Finds and returns a list of strings for experiences with a fixed location.
+
+    Args:
+        experiences_data (list): A list of dictionaries containing country,
+                                 region, city, and experience data.
+
+    Returns:
+        list: A list of strings, each formatted as 
+              "Experience Name, City, Region, Country".
+    """
+    fixed_location_experiences = []
+    experience_ids = []
+    
+    for country in experiences_data:
+        country_name = country['name']
+        for region in country['regions']:
+            region_name = region['name']
+            for city in region['cities']:
+                city_name = city['name']
+                for experience in city['experiences']:
+                    # Check if the 'fixed_location' key exists and is True.
+                    if experience.get('fixed_location') == True:
+                        experience_name = experience['name']
+                        exp_id = experience['id']
+
+                        # Append the formatted string to the first list
+                        formatted_string = f"{experience_name}, {city_name}, {region_name}, {country_name}"
+                        fixed_location_experiences.append(formatted_string)
+
+                        # Append the experience ID to the second list
+                        experience_ids.append(exp_id)
+
+
+    return fixed_location_experiences, experience_ids
+
+
+
+
+
+def pick_best_place(places):
+    """
+    Pick the single best place from a list of places.
+    Criteria:
+    1. Highest userRatingCount
+    2. If tie, highest rating
+    """
+    if not places:
+        return None
+    
+    sorted_places = sorted(
+        places,
+        key=lambda p: (p.get("userRatingCount", 0), p.get("rating", 0)),
+        reverse=True
+    )
+    return sorted_places[0]
+
+
+async def google_places_text_search(session, text_query, api_key):
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": FIELD_MASK,
+    }
+
+    all_places = []
+    page_token = None
+
+    while True:
+        body = {
+            "textQuery": text_query,
+            "pageSize": 20,
+            "pageToken": page_token
+        }
+
+        try:
+            async with session.post(BASE_URL, headers=headers, data=json.dumps(body)) as resp:
+                if resp.status != 200:
+                    text = await resp.text()
+                    print(f"[ERROR] {text_query} → HTTP {resp.status}: {text}")
+                    break
+
+                search_results = await resp.json()
+                if "places" in search_results:
+                    all_places.extend(search_results["places"])
+
+                page_token = search_results.get("nextPageToken")
+                if not page_token:
+                    break
+
+        except Exception as e:
+            print(f"[ERROR] {text_query} → {e}")
+            break
+
+    # Pick only the best place
+    best = pick_best_place(all_places)
+    if best:
+        coords = best.get("location", {})
+        result = {
+            "name": best.get("displayName", {}).get("text"),
+            "lat": coords.get("latitude"),
+            "lng": coords.get("longitude"),
+            "googleMapsUri": best.get("googleMapsUri"),
+            "user_ratings": best.get("userRatingCount")
+        }
+        #print(f"[DONE] {text_query} → picked {result['name']} ({result['lat']}, {result['lng']})")
+        return result
+    else:
+        print(f"[NONE] {text_query} → no places found")
+        return None
+
+
+async def get_id_to_coords(experience_ids, experiences_list):
+    """
+    Runs Google Places searches concurrently and returns
+    a dict mapping exp_id → [lat, lng].
+    """
+    async with aiohttp.ClientSession() as session:
+        tasks = [google_places_text_search(session, exp, API_KEY) for exp in experiences_list]
+        results = await asyncio.gather(*tasks)
+
+    id_to_coords = {}
+    for exp_id, place in zip(experience_ids, results):
+        if place:
+            id_to_coords[exp_id] = [place["lat"], place["lng"]]
+        else:
+            id_to_coords[exp_id] = None  # or skip
+
+    return id_to_coords
+
+
+def update_experience_coordinates(experiences_data, id_to_coords):
+    """
+    Updates the coordinates of experiences in the data based on a given mapping.
+
+    Args:
+        experiences_data (list): The original list of dictionaries with
+                                 country, region, city, and experience data.
+        id_to_coords (dict): A dictionary mapping experience IDs to new
+                             coordinate values (e.g., {'exp_101': [lat, lon]}).
+
+    Returns:
+        list: The modified experiences_data list with updated coordinates.
+    """
+    # Iterate through the data structure to find experiences
+    for country in experiences_data:
+        for region in country['regions']:
+            for city in region['cities']:
+                for experience in city['experiences']:
+                    exp_id = experience.get('id')
+
+                    # Check if the experience's ID is in the mapping dictionary
+                    if exp_id in id_to_coords:
+                        new_coords = id_to_coords[exp_id]
+                        # Apply validation rule: only update if new coordinates are not None
+                        if new_coords is not None:
+                            experience['coordinates'] = new_coords
+                        else:
+                            # If the new coordinates are None, set fixed_location to False
+                            experience['fixed_location'] = False
+    
+    return experiences_data
+
+
 
 def run_llm_test(sample_experience_data, user_preferences, considerations,
                  add_experiences, remove_experiences_ids,
@@ -136,7 +326,7 @@ def run_llm_test(sample_experience_data, user_preferences, considerations,
 
     try:
 
-        response = client_geenrae.models.generate_content(
+        response = client_geenrae.aio.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=inputs,
                     config=types.GenerateContentConfig(
@@ -174,15 +364,6 @@ def strip_ids_and_coordinates(data):
             "regions": [],
         }
 
-        if country.get("nationalExperiences", []):
-            country_clean["nationalExperiences"] = []
-                    
-
-        # Clean national experiences
-        for exp in country.get("nationalExperiences", []):
-            country_clean["nationalExperiences"].append({
-                "name": exp.get("name")
-            })
 
         # Clean regions
         for region in country.get("regions", []):
@@ -191,14 +372,6 @@ def strip_ids_and_coordinates(data):
                 "cities": [],
             }
 
-            if region.get("regionalExperiences", []):
-                region_clean["regionalExperiences"] = []
-        
-            # Clean regional experiences
-            for exp in region.get("regionalExperiences", []):
-                region_clean["regionalExperiences"].append({
-                    "name": exp.get("name")
-                })
 
             # Clean cities
             for city in region.get("cities", []):
@@ -238,33 +411,14 @@ def add_random_experience_data(data):
     Args:
         data (list): The list of country dictionaries.
     """
-    days_of_week = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
-    operating_hours = {day: "9.00 am - 5.00 pm" for day in days_of_week}
+
     
     for country in data:
-        # Update national experiences
-        for national_exp in country.get("nationalExperiences", []):
-            national_exp.update({
-                "ratings": round(random.uniform(3.5, 5.0), 1),
-                "operating_hours": operating_hours,
-                "images": random.sample(image_urls, random.randint(1, 3))
-            })
-
         for region in country.get("regions", []):
-            # Update regional experiences
-            for regional_exp in region.get("regionalExperiences", []):
-                regional_exp.update({
-                    "ratings": round(random.uniform(3.5, 5.0), 1),
-                    "operating_hours": operating_hours,
-                    "images": random.sample(image_urls, random.randint(1, 3))
-                })
-
             # Update city experiences
             for city in region.get("cities", []):
                 for city_exp in city.get("experiences", []):
                     city_exp.update({
-                        "ratings": round(random.uniform(3.5, 5.0), 1),
-                        "operating_hours": operating_hours,
                         "images": random.sample(image_urls, random.randint(1, 3))
                     })
 
@@ -325,7 +479,7 @@ def sugget_llm_test(queries):
 
     try:
         print( " [sugget_llm_test]  gemini call")
-        response = client_suggeet.models.generate_content(
+        response = client_suggeet.aio.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=inputs,
                     config=types.GenerateContentConfig(
@@ -344,47 +498,8 @@ def sugget_llm_test(queries):
         print(e)
         return None
 
-'''
-# 1️⃣ GENERATION MODE TEST (empty data)
-print("\n=== GENERATION MODE ===\n")
-generated_data = run_llm_test(
-    sample_experience_data=[],  # Empty => generation mode
-    user_preferences=["Prefer coastal cities", "Avoid very cold climates"],
-    considerations=["Wheelchair accessible", "Family-friendly activities"],
-    add_experiences=["A scenic coastal drive in California", "Traditional tea ceremony in Japan"],
-    remove_experiences_ids=[],
-    add_countries=["United States", "Japan"],
-    remove_countries_ids=[],
-    add_regions=["California", "Kyoto Prefecture"],
-    remove_regions_ids=[],
-    add_cities=["Los Angeles", "Kyoto"],
-    remove_cities_ids=[]
-)
-print(json.dumps(generated_data, indent=2))
 
-
-# 2️⃣ UPDATE MODE TEST (use generated data)
-print("\n=== UPDATE MODE ===\n")
-updated_data = run_llm_test(
-    sample_experience_data=generated_data,  # Pass previous output
-    user_preferences=["Prefer nature and outdoor adventures"],
-    considerations=["Pet-friendly"],
-    add_experiences=["Kayaking in Monterey Bay"],
-    remove_experiences_ids=["exp_01"],  # Remove by ID
-    add_countries=["Canada"],
-    remove_countries_ids=["country_02"],  # Example: remove second country
-    add_regions=["British Columbia"],
-    remove_regions_ids=[],
-    add_cities=["Vancouver"],
-    remove_cities_ids=[]
-)
-print(json.dumps(updated_data, indent=2))
-'''
-
-
-
-
-
+# The original function provided by the user
 def diff_experiences_data(original, updated):
     """Compare two hierarchical travel experience datasets and return structured differences.
 
@@ -392,7 +507,7 @@ def diff_experiences_data(original, updated):
     - Countries
     - Regions (by country)
     - Cities (by region)
-    - Experiences (city-level, regional-level, and national-level)
+    - Experiences (city-level)
 
     Cascading removals are applied:
     - Removing a country also removes its regions, cities, and all related experiences.
@@ -400,42 +515,11 @@ def diff_experiences_data(original, updated):
     - Removing a city also removes its experiences.
 
     Args:
-        original (list[dict]): The original dataset, structured as:
-            [
-                {
-                    "id": str,        # Country ID
-                    "name": str,
-                    "regions": [
-                        {
-                            "id": str,  # Region ID
-                            "name": str,
-                            "cities": [
-                                {
-                                    "id": str,  # City ID
-                                    "name": str,
-                                    "experiences": [{"id": str, "name": str}, ...]
-                                }
-                            ],
-                            "regionalExperiences": [{"id": str, "name": str}, ...]
-                        }
-                    ],
-                    "nationalExperiences": [{"id": str, "name": str}, ...]
-                }
-            ]
-        updated (list[dict]): The updated dataset with the same structure.
+        original (list[dict]): The original dataset.
+        updated (list[dict]): The updated dataset.
 
     Returns:
-        dict: A structured diff with keys:
-            {
-                "new_countries_add": {country_id: country_name},
-                "countries_remove": {country_id: country_name},
-                "new_regions_add_by_country": {country_id: {region_id: region_name}},
-                "regions_remove_by_country": {country_id: {region_id: region_name}},
-                "new_cities_add_by_region": {region_id: {city_id: city_name}},
-                "cities_remove_by_region": {region_id: {city_id: city_name}},
-                "new_experiences_by_city": {city_or_region_or_country_id: {exp_id: exp_name}},
-                "remove_experiences_by_city": {city_or_region_or_country_id: {exp_id: exp_name}}
-            }
+        dict: A structured diff.
     """
     def list_to_dict(lst):
         # Converting list of {id, name} to a flat {id: name} format makes comparison faster
@@ -494,10 +578,6 @@ def diff_experiences_data(original, updated):
                     if orig_exps:
                         results["remove_experiences_by_city"][city_id] = orig_exps
 
-                # Remove region-level experiences
-                orig_reg_exps = {e["id"]: e["name"] for e in orig_regions[rid].get("regionalExperiences", [])}
-                if orig_reg_exps:
-                    results["remove_experiences_by_city"][rid] = orig_reg_exps
 
         # Process regions that still exist in both datasets
         for rid, upd_region in upd_regions.items():
@@ -538,35 +618,6 @@ def diff_experiences_data(original, updated):
                 if removed_exps:
                     results["remove_experiences_by_city"][city_id] = removed_exps
 
-            # Compare regional-level experiences (use region ID as key)
-            upd_reg_exps = {e["id"]: e["name"] for e in upd_region.get("regionalExperiences", [])}
-            orig_reg_exps = {e["id"]: e["name"] for e in orig_regions.get(rid, {}).get("regionalExperiences", [])} if rid in orig_regions else {}
-
-
-            added_reg_exps = {eid: upd_reg_exps[eid] for eid in upd_reg_exps if eid not in orig_reg_exps}
-            removed_reg_exps = {eid: orig_reg_exps[eid] for eid in orig_reg_exps if eid not in upd_reg_exps}
-
-            if added_reg_exps:
-                results["new_experiences_by_city"][rid] = added_reg_exps
-            if removed_reg_exps:
-                results["remove_experiences_by_city"][rid] = removed_reg_exps
-
-    # Compare national-level experiences (use country ID as key)
-    for cid, upd_country in upd_countries.items():
-        upd_nat_exps = {e["id"]: e["name"] for e in upd_country.get("nationalExperiences", [])}
-        if cid in orig_countries:
-            orig_nat_exps = {e["id"]: e["name"] for e in orig_countries[cid].get("nationalExperiences", [])}
-        else:
-            orig_nat_exps = {}
-
-        added_nat_exps = {eid: upd_nat_exps[eid] for eid in upd_nat_exps if eid not in orig_nat_exps}
-        removed_nat_exps = {eid: orig_nat_exps[eid] for eid in orig_nat_exps if eid not in upd_nat_exps}
-
-        if added_nat_exps:
-            results["new_experiences_by_city"][cid] = added_nat_exps
-        if removed_nat_exps:
-            results["remove_experiences_by_city"][cid] = removed_nat_exps
-
     # Cascade removal for countries completely missing in the updated dataset
     for cid, orig_country in orig_countries.items():
         if cid not in upd_countries:
@@ -583,14 +634,6 @@ def diff_experiences_data(original, updated):
                     orig_exps = {e["id"]: e["name"] for e in city.get("experiences", [])}
                     if orig_exps:
                         results["remove_experiences_by_city"][city_id] = orig_exps
-
-                orig_reg_exps = {e["id"]: e["name"] for e in region.get("regionalExperiences", [])}
-                if orig_reg_exps:
-                    results["remove_experiences_by_city"][rid] = orig_reg_exps
-
-            orig_nat_exps = {e["id"]: e["name"] for e in orig_country.get("nationalExperiences", [])}
-            if orig_nat_exps:
-                results["remove_experiences_by_city"][cid] = orig_nat_exps
 
     return results
 

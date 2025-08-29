@@ -43,8 +43,8 @@ class PlanExperienceMicroserviceResponse(BaseModel):
 # ---------------------------
 class ManageDayWiseItineraryRequest(BaseModel):
     user_id: str
-    user_starting_location: str
-    considerations: List[str]
+    user_starting_location: Optional[List[str]]
+    considerations: Optional[List[str]]
     itinerary_country_updates: Optional[List[str]]
     itinerary_region_updates: Optional[List[str]]
     itinerary_city_updates: Optional[List[str]]
@@ -55,12 +55,12 @@ class ManageDayWiseItineraryRequest(BaseModel):
 
 class ManageDayWiseItineraryResponse(BaseModel):
     user_id: str
-    summarized_itinerary_response: Any
+    summarized_day_wise: Any
 
 class ManageDayWiseItineraryMicroserviceResponse(BaseModel):
     user_id: str
     raw_itinerary_response: Any
-    summarized_itinerary_response: Any
+    summarized_day_wise: Any
 
 # ---------------------------
 # 4. Get Updated State

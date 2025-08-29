@@ -79,7 +79,6 @@ async def plan_experience(req: PlanExperienceRequest):
 @app.post("/manage_day_wise_itinerary", response_model=ManageDayWiseItineraryResponse)
 async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
 
-    # NOTE : TO BE IMPLEMENTED 
     state = get_user_state(req.user_id)
 
     updated_experiences_data = state.get('raw_experience_response')
@@ -87,12 +86,12 @@ async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
     # clear the consolidated_updates_list after it gotten
 
     # merge all the consolidated updates
-    consolidated_updates =  merge_diff_results(consolidated_updates_list)
+    consolidated_updates_with_conflicts =  merge_diff_results(consolidated_updates_list)
 
-    final_consolidated_updates = clean_conflicts_with_truth(consolidated_updates, updated_experiences_data)
+    # Run the function to clean the conflicts
+    final_consolidated_updates = clean_conflicts_with_truth(consolidated_updates_with_conflicts, updated_experiences_data)
 
-    # NOTE other fields t o be implemented after activiity API
-    state = get_user_state(req.user_id)
+
     payload = {
         "user_id" : req.user_id,
         "starting_location": req.user_starting_location,
@@ -119,10 +118,10 @@ async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
         "http://0.0.0.0:8007/manage_day_wise_itinerary",
         payload=payload
     )
-    await save_user_state(req.user_id, 'raw_itinerary_response', microservice_response.get('raw_itinerary_response'))
+    await save_user_state(req.user_id, 'raw_itinerary_response', microservice_response.get('raw_day_wise'))
     return ManageDayWiseItineraryResponse(
         user_id=req.user_id,
-        summarized_itinerary_response=microservice_response.get('summarized_itinerary_response')
+        summarized_day_wise=microservice_response.get('summarized_day_wise')
     )
 
 

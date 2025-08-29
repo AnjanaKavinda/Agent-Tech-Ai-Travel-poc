@@ -40,8 +40,8 @@ config = {
 }
 
 memory = Memory.from_config(config)
-memory.reset()
-#memory.add()
+#memory.reset() # doing this will result a complete wipe of the database!!. do not do this unless you want to start fresh in development. never do this in production.
+
 
 # Initialize the FastAPI app
 app = FastAPI()

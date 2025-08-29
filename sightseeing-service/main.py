@@ -110,7 +110,15 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
                  add_regions, remove_regions_ids,
                  add_cities, remove_cities_ids)
         
-        # Call the function to add the new fields
+        fixed_location_experiences, experience_ids = find_fixed_location_experiences(updated_sample_experience_data)
+
+        id_to_coords = get_id_to_coords(experience_ids, fixed_location_experiences)
+
+        # Call the function to update the data
+        updated_sample_experience_data = update_experience_coordinates(updated_sample_experience_data, id_to_coords)
+
+
+        # Call the function to add random images fields
         updated_sample_experience_data = add_random_experience_data(updated_sample_experience_data)
 
 

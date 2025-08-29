@@ -141,78 +141,91 @@ def merge_diff_results(results_list):
 
 
 
+def build_truth_sets(data):
+    """
+    Helper function to build sets of IDs for quick lookup.
+    This is a simplified version for demonstration.
+    """
+    truth_sets = {
+        "countries": set(),
+        "regions": set(),
+        "cities": set(),
+        "experiences": set()
+    }
+
+    for country in data:
+        truth_sets["countries"].add(country["id"])
+        for region in country.get("regions", []):
+            truth_sets["regions"].add(region["id"])
+            for city in region.get("cities", []):
+                truth_sets["cities"].add(city["id"])
+                for experience in city.get("experiences", []):
+                    truth_sets["experiences"].add(experience["id"])
+    return truth_sets
+
 def clean_conflicts_with_truth(merged_diffs, updated_experiences_data):
     """Remove conflicting entries from merged diffs based on absolute truth data.
-    
+
     This ensures that "add" sections only contain IDs present in the truth data,
     and "remove" sections only contain IDs absent from the truth data.
-    
+
     Args:
         merged_diffs (dict): The merged diff results from merge_diff_results().
         updated_experiences_data (dict): The most recent truth dataset.
-    
+
     Returns:
         dict: Cleaned merged diffs with conflicts resolved.
     """
 
-    # --- Countries ---
-    # Remove added countries that aren't in truth
+    truth_sets = build_truth_sets(updated_experiences_data)
+
+    # Countries
     merged_diffs["new_countries_add"] = {
-        cid: cname
-        for cid, cname in merged_diffs["new_countries_add"].items()
-        if cid in updated_experiences_data.get("countries", {})
+        cid: cname for cid, cname in merged_diffs.get("new_countries_add", {}).items()
+        if cid in truth_sets["countries"]
     }
-    # Remove removed countries that are in truth
     merged_diffs["countries_remove"] = {
-        cid: cname
-        for cid, cname in merged_diffs["countries_remove"].items()
-        if cid not in updated_experiences_data.get("countries", {})
+        cid: cname for cid, cname in merged_diffs.get("countries_remove", {}).items()
+        if cid not in truth_sets["countries"]
     }
 
-    # --- Regions ---
-    def filter_nested_add(nested_dict, truth_parent_key, truth_child_key):
-        """Keep only children in truth data for nested 'add' fields."""
+    # Regions
+    def filter_nested_add(nested_dict, valid_set):
         cleaned = {}
         for parent_id, children in nested_dict.items():
-            if parent_id in updated_experiences_data.get(truth_parent_key, {}):
-                truth_children = updated_experiences_data[truth_parent_key][parent_id].get(truth_child_key, {})
-                valid_children = {cid: cname for cid, cname in children.items() if cid in truth_children}
-                if valid_children:
-                    cleaned[parent_id] = valid_children
+            valid_children = {cid: cname for cid, cname in children.items() if cid in valid_set}
+            if valid_children:
+                cleaned[parent_id] = valid_children
         return cleaned
 
-    def filter_nested_remove(nested_dict, truth_parent_key, truth_child_key):
-        """Keep only children absent in truth data for nested 'remove' fields."""
+    def filter_nested_remove(nested_dict, valid_set):
         cleaned = {}
         for parent_id, children in nested_dict.items():
-            truth_children = updated_experiences_data.get(truth_parent_key, {}).get(parent_id, {}).get(truth_child_key, {})
-            invalid_children = {cid: cname for cid, cname in children.items() if cid not in truth_children}
+            invalid_children = {cid: cname for cid, cname in children.items() if cid not in valid_set}
             if invalid_children:
                 cleaned[parent_id] = invalid_children
         return cleaned
 
-    # Regions add/remove
     merged_diffs["new_regions_add_by_country"] = filter_nested_add(
-        merged_diffs["new_regions_add_by_country"], "countries", "regions"
+        merged_diffs.get("new_regions_add_by_country", {}), truth_sets["regions"]
     )
     merged_diffs["regions_remove_by_country"] = filter_nested_remove(
-        merged_diffs["regions_remove_by_country"], "countries", "regions"
+        merged_diffs.get("regions_remove_by_country", {}), truth_sets["regions"]
     )
 
-    # Cities add/remove
     merged_diffs["new_cities_add_by_region"] = filter_nested_add(
-        merged_diffs["new_cities_add_by_region"], "regions", "cities"
+        merged_diffs.get("new_cities_add_by_region", {}), truth_sets["cities"]
     )
     merged_diffs["cities_remove_by_region"] = filter_nested_remove(
-        merged_diffs["cities_remove_by_region"], "regions", "cities"
+        merged_diffs.get("cities_remove_by_region", {}), truth_sets["cities"]
     )
 
-    # Experiences add/remove
     merged_diffs["new_experiences_by_city"] = filter_nested_add(
-        merged_diffs["new_experiences_by_city"], "cities", "experiences"
+        merged_diffs.get("new_experiences_by_city", {}), truth_sets["experiences"]
     )
     merged_diffs["remove_experiences_by_city"] = filter_nested_remove(
-        merged_diffs["remove_experiences_by_city"], "cities", "experiences"
+        merged_diffs.get("remove_experiences_by_city", {}), truth_sets["experiences"]
     )
 
     return merged_diffs
+
