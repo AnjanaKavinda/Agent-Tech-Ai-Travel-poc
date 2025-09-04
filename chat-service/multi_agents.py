@@ -94,7 +94,7 @@ summarization_model= ChatGoogleGenerativeAI(
 
 )
 
-# NOTE : in production , pre cach the system insturctoins for each agent model. google context cache
+# NOTE : in production , pre cache the system insturctoins for each agent model. google context cache
 # https://ai.google.dev/gemini-api/docs/caching?lang=python
 # https://python.langchain.com/api_reference/google_genai/chat_models/langchain_google_genai.chat_models.ChatGoogleGenerativeAI.html#langchain_google_genai.chat_models.ChatGoogleGenerativeAI.cached_content
 
@@ -103,17 +103,33 @@ summarization_model= ChatGoogleGenerativeAI(
 # -------------------------------
 
 
-max_summary_tokens = 300
+max_summary_tokens = 500
 summarization_model.bind(max_tokens=max_summary_tokens)
 def summarize_model_call(state: GraphState):
+    """
+    Summarize the conversation history in a LangGraph multi-agent system.
 
+    This function is triggered on every user input. However, an actual
+    summarization is only performed when the accumulated conversation
+    history exceeds a configured token threshold. This ensures that the
+    system can retain essential context while preventing the conversation
+    state from becoming too large for efficient processing.
+    """
     state_messages = state["messages"]
+    
 
-    # Loop backwards efficiently without reversing the list
-    for i in range(len(state_messages) - 1, -1, -1):
-        msg = state_messages[i]
+
+    first_human_msg_id = None
+    last_human_msg_id = None # 
+
+    for msg in state_messages:
         if isinstance(msg, HumanMessage):
-            must_present_msg_id = msg.id
+            if first_human_msg_id is None:
+                first_human_msg_id = msg.id  # set only once
+            last_human_msg_id = msg.id      # keeps updating
+
+
+
 
     # Get the set of previously summarized message IDs
     running_summary = state.get("summary")
@@ -134,22 +150,26 @@ def summarize_model_call(state: GraphState):
         # IMPORTANT: Pass running summary, if any
         running_summary=running_summary,  
         model=summarization_model, 
-        max_tokens=500,  # This is the max token budget for the resulting list of messages after summarization. 
-        max_tokens_before_summary=500,  
+        max_tokens=1000,  # This is the max token budget for the resulting list of messages after summarization. 
+        max_tokens_before_summary=1000,  
         max_summary_tokens=max_summary_tokens # how long the summry shold be
     )
 
 
-    messeges = summarization_result.messages # this is always ture and have the meseges list to feed
+    messeges = summarization_result.messages # this is always ture and have the meseges list to feed to llm
     running_summary = summarization_result.running_summary
     to_remove = []
     rnn_smry  = None
 
+    # TO DO . remove the old running summury meseges as it casues the model confuse if that present
+
+    # remove summurized meseges from the state
     if running_summary:
         rnn_smry = running_summary
         existing_ids = {msg.id for msg in state_messages}
         for m_id in running_summary.summarized_message_ids:
-            if m_id != must_present_msg_id and m_id in existing_ids:
+            # make sure that we are not removing the latest user messege as it must present
+            if m_id != last_human_msg_id and m_id in existing_ids and (last_human_msg_id!=first_human_msg_id):
                 to_remove.append(RemoveMessage(id=m_id))
 
     # remove any previous system summary meseges and summrized mesege ids
@@ -162,7 +182,7 @@ def summarize_model_call(state: GraphState):
 
 
 
-# Itinerary Agent — handles day-wise itinerary + common tools
+# Itinerary Agent — handles day-wise itinerary + tools
 itinerary_agent = create_react_agent(
     model=model_itin,
     tools=[
@@ -172,13 +192,13 @@ itinerary_agent = create_react_agent(
         get_user_profile_data,
         itinerary_agent_response_to_supervisor
     ],
-    pre_model_hook=None, # have a hook to remove useless messeges
+    pre_model_hook=None,
     name="itinerary_agent",
     prompt=itinerary_agent_prompt,
     debug=False
 )
 
-# Experience Agent — handles experience planning + common tools
+# Experience Agent — handles experience planning + tools
 experience_agent = create_react_agent(
     model=model_exp,
     tools=[
@@ -188,7 +208,7 @@ experience_agent = create_react_agent(
         get_user_profile_data,
         experience_agent_response_to_supervisor
     ],
-    pre_model_hook=None, # have a hook to remove useless messeges
+    pre_model_hook=None,
     name="experience_agent",
     prompt=experience_agent_prompt,
     debug=False
@@ -198,7 +218,7 @@ experience_agent = create_react_agent(
 # -------------------------------
 
 
-# Chat/ supervisor Agent — has internet access + all common tools
+# Chat/ supervisor Agent — has internet access + tools
 supervisor = create_react_agent(
     model=model_chat,
     prompt=chat_agent_prompt,
@@ -219,9 +239,6 @@ supervisor = create_react_agent(
     debug=False
 )
 
-
-# NOTE : LLM post-processing
-# Structured output requires an additional call to the LLM to format the response according to the schema.
 
 
 # Compile into an app
@@ -266,12 +283,14 @@ async def invoke_agent(message, config_for_this_user):
     )
 
 
-    print("got final response")
+    #print("got final response")
     #print(response)
     raw_llm_response = response['messages'][-1].content
 
-    # NOTE in production , use real user prodile data fetched from database
-    prompt_list = generate_follow_up_queries(
+    # TODO: `user_profile` currently contains placeholder dummy data.
+    # In production, this should be replaced with real user preference data
+    # collected when the user first registers and fetched from the database.
+    prompt_list = await generate_follow_up_queries(
         message,
         last_reply=raw_llm_response,
         user_profile="Prefers calm, natural, and relaxing places. Interested in nature, scenic views, and wellness activities."
@@ -279,6 +298,6 @@ async def invoke_agent(message, config_for_this_user):
 
     # save the thread histry
     await add_to_memory_fun(raw_llm_response, message, config_for_this_user['user_id'], config_for_this_user['thread_id'])
-    print("memry saved")
+    #print("memry saved")
     return raw_llm_response, prompt_list
 

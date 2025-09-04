@@ -9,67 +9,15 @@ from langgraph.prebuilt import InjectedState
 from langgraph.graph import MessagesState
 from langgraph.types import Command
 
-import re
-import json
-
-
-def parse_message_content(raw):
-    """
-    Parse a raw message that may be a string, list of strings, JSON, or any kind of
-    unstructured LLM response. The purpose is to extract llm_response and follow_up_queries
-    from unpredictable AI model outputs, returning a normalized dict.
-    """
-    try:
-        # --- 1. Normalize input to string ---
-        if isinstance(raw, list):
-            content = " ".join(map(str, raw))
-        else:
-            content = str(raw).strip()
-
-        # --- 2. Remove Markdown-style ```json ... ``` fences ---
-        content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE | re.MULTILINE)
-        content = re.sub(r"\s*```$", "", content, flags=re.MULTILINE)
-
-        # --- 3. Try to extract JSON substring (non-greedy match between first { and last }) ---
-        match = re.search(r"\{.*\}", content, re.DOTALL)
-        if match:
-            json_str = match.group(0)
-            try:
-                data = json.loads(json_str)
-
-                llm_response = str(data.get("llm_response", "")).strip()
-                follow_ups = data.get("follow_up_queries", [])
-
-                # Ensure follow_ups is always a list
-                if isinstance(follow_ups, str):
-                    follow_ups = [follow_ups]
-                elif not isinstance(follow_ups, list):
-                    follow_ups = [str(follow_ups)] if follow_ups else []
-
-                return {
-                    "llm_response": llm_response or content,  # fallback to content if empty
-                    "follow_up_queries": follow_ups,
-                }
-            except json.JSONDecodeError:
-                pass  # fall through to raw text handling
-
-        # --- 4. No JSON found → treat raw text as plain response ---
-        return {
-            "llm_response": content.strip(),
-            "follow_up_queries": []
-        }
-
-    except Exception as e:
-        # --- 5. Fallback: treat everything as raw text ---
-        return {
-            "llm_response": str(raw).strip(),
-            "follow_up_queries": []
-        }
-
-
-
-
 def create_handoff_tool_sub_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
+    """
+    Create a handoff tool that allows a sub-agent to transfer control
+    (and conversation context) back to a supervisor agent or another 
+    specified agent in the LangGraph multi-agent workflow.
+
+    This is useful in hierarchical or supervisor-subagent patterns,
+    where sub-agents can escalate or delegate tasks to a parent agent.
+    """
     st_name = supervisor_name.strip().replace(" ", "_")
     name = f"response_to_{st_name}"
 
@@ -120,6 +68,15 @@ experience_agent_response_to_supervisor = create_handoff_tool_sub_agent(
 
 
 def create_handoff_tool_supervisor_to_exp_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
+    """
+    A specialized custom handoff tool that allows a supervisor agent 
+    to transfer control (along with the conversation context) to 
+    experience agent.
+
+    This can be further customized as needed for specific workflows 
+    or domain requirements.
+    """
+
     sbf_name = sub_agent_name.strip().replace(" ", "_")
     name = f"assign_to_{sbf_name}"
 
@@ -154,6 +111,15 @@ def create_handoff_tool_supervisor_to_exp_agent(*, supervisor_name: str, sub_age
 
 
 def create_handoff_tool_supervisor_to_itin_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
+    """
+    A specialized custom handoff tool that allows a supervisor agent 
+    to transfer control (along with the conversation context) to 
+    itinerary agent.
+
+    This can be further customized as needed for specific workflows 
+    or domain requirements.
+    """
+
     sbf_name = sub_agent_name.strip().replace(" ", "_")
     name = f"assign_to_{sbf_name}"
 
@@ -221,7 +187,7 @@ def get_user_plan_itinerary_status(config: RunnableConfig):
     travelplan = config['experiences'] # raw experiences object is the travelplan
     itinerary = config['itinerary']
 
-    print(" [called]  plan itinerary status ")
+    #print(" [called]  plan itinerary status ")
     # Case 1: No travel plan at all
     if travelplan is None:
         return (
@@ -254,7 +220,7 @@ def get_plan_id_name_map(config: RunnableConfig):
             - If a plan exists: A mapping of element IDs to their names.
             - If no plan is found: An empty dictionary.
     """
-    print("[ called ] get_plan_id_name_map")
+    #print("[ called ] get_plan_id_name_map")
     config = config["configurable"]
     experiences = config['experiences']
 
@@ -262,7 +228,7 @@ def get_plan_id_name_map(config: RunnableConfig):
         experiences = simplify_experiences(experiences)
     else:
         experiences = {}
-    print("[ end ] get_plan_id_name_map")
+    #print("[ end ] get_plan_id_name_map")
 
     return experiences
 
@@ -278,13 +244,13 @@ def get_day_wise_itinerary_id_name_map(config: RunnableConfig):
             - If an itinerary exists: A mapping of element IDs to their names.
             - If no itinerary is found: An empty dictionary.
     """
-    print("[ called ] get_day_wise_itinerary_id_name_map")
+    #print("[ called ] get_day_wise_itinerary_id_name_map")
 
     config = config["configurable"]
     itinerary = config['itinerary']
 
     itinerary = simplify_itinerary(itinerary)
-    print("[ end ] get_day_wise_itinerary_id_name_map")
+    #print("[ end ] get_day_wise_itinerary_id_name_map")
 
     return itinerary
 
@@ -306,15 +272,14 @@ async def get_user_profile_data(queries: List[str], config: RunnableConfig) -> s
         str: A formatted string containing relevant user profile details.
 
     """
-    print("[ called ] get_user_profile_data")
+    #print("[ called ] get_user_profile_data")
     config = config["configurable"]
     user_id = config['user_id']
     thread_id= config['thread_id']
 
 
     response = await search_memory_fun(queries, user_id, thread_id)
-    print(response)
-    print("[ end ] get_user_profile_data")
+    #print("[ end ] get_user_profile_data")
 
 
     return response
@@ -331,8 +296,12 @@ def internet_access(queries: List[str]) -> str:
         str: Search results.
     """
 
-    print("[ called ] internet_access")
-    print(queries)
+    # TO BE IMPLEMENTED IF NEEDED:
+    # Internet access may be required to provide the best user experience.
+    # For example, a user might ask the chat agent for real-time information 
+    # such as ticket prices for tourist attractions or other time-sensitive 
+    # data that should not rely solely on the LLM's trained knowledge.
+    
     return "Not implemented. use your knowledge"
 
 
@@ -376,7 +345,7 @@ def get_plan_specific_context(
     config = config["configurable"]
     experiences = config['experiences']
 
-    print("[ called ] get_plan_specific_context")
+    #print("[ called ] get_plan_specific_context")
 
     countries_ids = countries_ids or []
     regions_ids = regions_ids or []
@@ -414,7 +383,7 @@ def get_plan_specific_context(
         if new_country["regions"]:
             filtered_result.append(new_country)
 
-    print("[ end ] get_plan_specific_context")
+    #print("[ end ] get_plan_specific_context")
 
     return filtered_result
 
@@ -463,7 +432,7 @@ def get_itinerary_specific_context(
         - No deduplication is performed within a day because grouping naturally
           happens by day.
     """
-    print("[ call ] get_itinerary_context")
+    #print("[ call ] get_itinerary_context")
     config = config["configurable"]
     itinerary = config['itinerary']
 
@@ -479,7 +448,7 @@ def get_itinerary_specific_context(
     filtered_itinerary = {}
 
     if not filters_provided:
-        print("[ end ] get_itinerary_context")
+        #print("[ end ] get_itinerary_context")
         return itinerary
 
     for day_name, day_data in itinerary.items():
@@ -518,7 +487,7 @@ def get_itinerary_specific_context(
                 
             }
 
-    print("[ end ] get_itinerary_context")
+    #print("[ end ] get_itinerary_context")
     return filtered_itinerary
 
 
@@ -540,12 +509,12 @@ async def suggest_experience(queries: List[str], config: RunnableConfig):
     Returns:
         str: A description of suggested experiences that match the given queries.
     """
-    print("[ call ] suggest_experience")
+    #print("[ call ] suggest_experience")
     #print(queries)
     config = config["configurable"]
     user_id = config['user_id']
     resposne = await call_suggest_experience(user_id, queries)
-    print("[ end ] suggest_experience")
+    #print("[ end ] suggest_experience")
 
     return resposne['results']
 
@@ -597,12 +566,12 @@ async def plan_experience(
     remove_regions_ids = remove_regions_ids or []
     add_cities = add_cities or []
     remove_cities_ids = remove_cities_ids or []
-    print("[ call ] plan_experience")
+    #print("[ call ] plan_experience")
 
     resposne = {" An error occured"}
     try:
         resposne = await call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids)
-        print("[ end ] plan_experience")
+        #print("[ end ] plan_experience")
         return resposne['summarized_experience_response']
     except:
         return resposne
@@ -666,9 +635,9 @@ async def manage_day_wise_itinerary(
     itinerary_region_updates = itinerary_region_updates or []
     itinerary_city_updates = itinerary_city_updates or []
     itinerary_experience_updates = itinerary_experience_updates or []
-    print("[ call ] manage_day_wise_itinerary")
+    #print("[ call ] manage_day_wise_itinerary")
 
     response = await call_manage_day_wise_itinerary(user_id, considerations, user_starting_location, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates)
-    print("[ end ] manage_day_wise_itinerary")
+    #print("[ end ] manage_day_wise_itinerary")
 
-    return response['summarized_itinerary_response']
+    return response['summarized_day_wise']

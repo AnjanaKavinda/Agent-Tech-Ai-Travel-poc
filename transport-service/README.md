@@ -25,14 +25,6 @@ The service is **stateful** — itineraries are tied to `user_id` and stored int
    - All city-level day-wise itineraries are merged following `high_level_itinerary` order.
    - The **final itinerary** is returned to the client.
 
-4. **Persist State**
-   - Stored data includes:
-     - `user_id`
-     - `high_level_itinerary`
-     - Country location IDs (cities grouped by country ID)
-     - Day-wise itinerary per city ID
-     - Day-wise itinerary per country ID
-
 ---
 
 ### Update Request (Existing User ID)
@@ -48,19 +40,6 @@ The service is **stateful** — itineraries are tied to `user_id` and stored int
 
 ---
 
-
-## Internal Data Model (State)
-
-For each `user_id`, the following is stored:
-
-| Key | Description |
-| --- | ----------- |
-| `high_level_itinerary` | Structured dict: country → regions → cities visiting order |
-| `country_location_ids` | Mapping of country IDs to city IDs |
-| `daywise_itinerary_by_city` | Chronological day plans for each city |
-| `daywise_itinerary_by_country` | Aggregated day plans for each country |
-
----
 
 ## Notes
 - **Grounded Google Search**: Used during high-level itinerary generation to ensure real-world accuracy for locations, routes, transport metadata, and seasonal considerations.

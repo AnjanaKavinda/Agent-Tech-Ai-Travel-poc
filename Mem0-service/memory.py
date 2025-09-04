@@ -21,7 +21,7 @@ def add_to_memory(memory, model_response: str, user_response: str, user_id, thre
         None
     """
     try:
-        print("[add_to_memory] memry save triggered")
+        #print("[add_to_memory] memry save triggered")
         # Prepare the conversation turn in the correct format for the memory store.
         messages = [
             {"role": "user", "content": user_response},
@@ -29,7 +29,7 @@ def add_to_memory(memory, model_response: str, user_response: str, user_id, thre
         ]
 
         memory.add(messages, user_id=user_id, run_id=thread_id, infer=True)
-        print("[add_to_memory] memry finished")
+        #print("[add_to_memory] memry finished")
     except Exception as e:
         # Log the error for debugging; avoid crashing the app.
         # In production, replace print() with a proper logger.
@@ -62,7 +62,7 @@ def search_memory(memory, queries, user_id, thread_id=None):
     try:
         # Run the semantic search in memory for the given user thread.
         # Using `user_id` ensures the search is scoped to the correct conversation.
-        print("[search_memory]  triggered")
+        #print("[search_memory]  triggered")
 
         query_results = {}
 
@@ -74,7 +74,7 @@ def search_memory(memory, queries, user_id, thread_id=None):
             #print()
             query_results[query] = extract_memories_with_score(result)
         
-        print("[search_memory]  ended")
+        #print("[search_memory]  ended")
 
         return query_results
 

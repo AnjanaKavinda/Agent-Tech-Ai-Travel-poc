@@ -45,29 +45,10 @@ The system is currently **for local testing and development only** — not produ
 3. **Chat Agent routes request** to the Travel Planner Microservice.
 4. **Travel Planner**:
    - Determines which microservice(s) should handle the request.
-   - Forwards the request to **Travel Itinerary**, **Sightseeing**, or **Mem0** as needed.
+   - Forwards the request to **Travel Itinerary** or **Sightseeing** as needed.
    - Stores the returned **travel data objects** in its state.
 5. **Travel Planner returns** the downstream service response plus any stored travel data objects back to the Chat Agent.
 6. **Chat Agent responds to the user** with both a conversational answer and relevant travel information.
-
----
-
-## Architecture Diagram
-
-```mermaid
-flowchart LR
-    User[User Client] --> ChatAgent[Travel Assistance / Chat Agent]
-    ChatAgent --> Planner[Travel Planner Microservice]
-    Planner --> Itinerary[Travel Itinerary Microservice]
-    Planner --> Sightseeing[Sightseeing Microservice]
-    ChatAgent --> Mem0[Mem0 Microservice]
-    Itinerary --> Planner
-    Sightseeing --> Planner
-    Mem0 --> ChatAgent
-    Planner --> ChatAgent
-```
-
-
 
 ---
 
@@ -80,16 +61,7 @@ flowchart LR
 
 ## Important Testing Guidelines
 
-1. **Avoid triggering sub-agents during testing**
-   - The **Chat Agent Microservice** supervises two sub-agents:
-     - **Experience Agent** (for sightseeing/experience updates)
-     - **Itinerary Agent** (for itinerary management)
-   - These Itinerary Agent is still under testing.  
-     **Do not** send queries that would cause the Chat Agent to invoke that.
-   - Refer the provided user_smaple_requests.txt for testing.  
-
-
-2. **Thread ID usage for testing**
+1. **Thread ID usage for testing**
    - When sending a **first-time** user request, set:
      ```json
      "thread_id": "None"
@@ -146,14 +118,7 @@ flowchart LR
 
 
 
-3. **Environment File Generator And Gemini API Keys**
 
-  - Each microservice requires its own `.env` file containing **Google Gemini API keys**.
-  - To simplify setup, we provide a Python script that **automatically generates** the correct `.env` files for each service with placeholder values.
-  - From the **root directory** of the project, run:
-    ```bash
-    python generate_env_files.py
-    ```
   - #### 🔑 About the API Keys
 
     - All API keys in the `.env` files are **Google Gemini API keys**.  
@@ -242,7 +207,6 @@ Example:
 
 ## Notes
 - This setup allows **isolated debugging** of each microservice.
-- Avoid sending inputs that invoke the **Experience Agent** or **Itinerary Agent** until their workflows are fully tested.
 - Data persistence is local and temporary — restarting a service will reset its state unless otherwise configured.
 
 ---
@@ -254,64 +218,88 @@ LangGraph provides **built-in multi-turn memory** via:
 - `thread_id`: unique identifier for each conversation.
 - `checkpointer`: manages persistence of messages across turns (default: `InMemorySaver()`).
 
-By default:
-- **Entire conversation history** is saved and sent to the agents on each call.
-- When the **Chat Agent** invokes another agent (e.g., `Itinerary Agent`), the *entire history* is passed along as well.
+---
 
-This is **okay for development**, but it becomes problematic in **production**.
+
+
+# Understanding TPM, RPM, and API Keys for LLM Usage
+
+When working with third-party LLM providers , API usage is governed by **rate limits**. The two most important limits are:
 
 ---
 
-## 🚨 The Context Window Problem
+## 🔹 Tokens Per Minute (TPM)
+- **Definition**: The maximum number of tokens (input + output combined) that can be processed per minute.
+- **What is a token?** Roughly 4 characters in English. For example:
+  - `"Hello world"` → 2 tokens  
+  - A 1,000-word essay → ~750 tokens
+- **Why it matters**: If we exceed the TPM limit, further requests will be rejected or throttled.
 
-LLMs have a **token context window** (e.g., 16K, 128K, or 200K tokens).  
-Every turn of conversation adds to this history. Over time:
-- The **conversation history grows very large**.
-- Eventually, the **context window is exceeded**.
-- Important details may be truncated or dropped.
-- Agents spend tokens reprocessing irrelevant old messages.
-
-In production, this leads to:
-- **Wasted compute costs**.
-- **Slower responses**.
-- **Loss of continuity** in conversations.
-
----
-
-## ✅ Production Strategy: Summarization-Based Memory
-
-Instead of sending the full raw history every time, we compress older turns into **summaries** using a dedicated LLM.  
-
-### How it works
-1. **Short-term memory**  
-   - Keep the most recent `N` turns verbatim (e.g., last 3–5 exchanges).
-2. **Long-term memory**  
-   - Once history exceeds a threshold (by turn count or token count),  
-     pass old messages through a **summarization LLM**.
-   - Replace the raw history with a **running summary**.
-   - Store the summary in `context` alongside the fresh turns.
-3. **Hybrid recall (optional)**  
-   - For more detail, integrate a **vector store** to retrieve specific past facts.
-
-### Benefits
-- Keeps **conversation alive indefinitely** without hitting token limits.
-- Ensures agents always see a **compressed but coherent view** of history.
-- Reduces **costs** and improves **latency** in production.
+**Example**:  
+If our plan allows **90k TPM**:
+- We could send **9 requests of 10k tokens each**, or  
+- **90 requests of 1k tokens each** per minute.  
+Anything beyond that will fail.
 
 ---
 
-## 🛠 Development vs. Production
+## 🔹 Requests Per Minute (RPM)
+- **Definition**: The maximum number of individual API calls allowed per minute.
+- **Why it matters**: Even if requests are small, we cannot exceed this cap.
 
-### Development (current)
-- Uses LangGraph’s **default memory** (`InMemorySaver`) with `thread_id`.
-- Every agent receives the **entire conversation history** each call.
-- Good for **debugging and iteration**.
+**Example**:  
+If our plan allows **3,500 RPM**:
+- We can make up to 3,500 separate API calls per minute.  
+- If we try 4,000 calls (even tiny ones), we’ll hit the limit and get blocked.
 
-### Production (planned)
-- Introduce **SummarizationNode** (or custom summarization logic).
-- Summarize conversation after:
-  - **N turns**, or
-  - **Token threshold** (e.g., >4K tokens).
-- Agents receive:
-  - Latest turns in full detail.
-  - A running summary of earlier context.
+---
+
+## ⚖️ How TPM and RPM Work Together
+Both limits apply at the same time:
+- Large prompts/outputs → hit **TPM** first  
+- Many small requests → hit **RPM** first  
+
+Providers enforce both simultaneously, and whichever cap is hit first blocks further requests.
+
+
+
+## ❌ Why a Single API Key Is Insufficient
+Our system has **multiple microservices**, and each service:
+- Makes its own LLM API calls.
+- Has varying workloads (some may generate long outputs, others make many small requests).
+
+If **all microservices share one API key**:
+1. **Shared bottleneck** – All requests contribute to the same TPM and RPM pool. One heavy service can block others.  
+2. **No isolation** – We can’t attribute or control usage per service. Debugging “who hit the limit” becomes impossible.  
+3. **Scalability issues** – As traffic grows, a single key will quickly exhaust limits.  
+4. **Operational risk** – If the shared key is rate-limited or suspended, all microservices fail together.
+
+
+## Solutions
+
+- **Separate API keys per microservice**  
+  Each microservice uses its own API key, meaning it has an isolated TPM/RPM quota pool.  
+  This prevents one service from starving the others.
+
+- **Track usage per request**  
+  Each service should:
+  - Count tokens (input + output) for every request.
+  - Count the number of requests sent per minute.
+  - Compare usage against the allowed TPM/RPM for that API key.
+
+- **Request queuing & retries**  
+  When near the limit, queue or delay new requests to avoid hitting the cap.  
+  Use retry logic with exponential backoff.
+
+- **Load distribution**  
+  Distribute requests intelligently across the minute instead of sending them all at once,  
+  so that spikes don’t exceed RPM/TPM.
+
+- **Monitoring & observability**  
+  Log TPM and RPM usage per microservice.  
+  Set alerts if a service consistently approaches its limits.
+
+- **Scaling**  
+  If traffic grows, request higher limits from the provider or allocate additional API keys  
+
+---

@@ -69,6 +69,8 @@ class GetUpdatedStateResponse(BaseModel):
     user_id: str
     raw_experience_response: Optional[Any]
     raw_itinerary_response: Optional[Any]
+    ideal_route_object: Optional[Any]
+
 
 class GetUpdatedStateRequest(BaseModel):
     user_id: str

@@ -1,5 +1,5 @@
 # main.py
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from models import (
     SuggestExperienceRequest, SuggestExperienceResponse,
     PlanExperienceRequest, PlanExperienceResponse,
@@ -78,12 +78,13 @@ async def plan_experience(req: PlanExperienceRequest):
 # ---------------------------
 @app.post("/manage_day_wise_itinerary", response_model=ManageDayWiseItineraryResponse)
 async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
+    print("DEBUG: /manage_day_wise_itinerary endpoint called.")
 
     state = get_user_state(req.user_id)
 
     updated_experiences_data = state.get('raw_experience_response')
     consolidated_updates_list = state.get('consolidated_updates_list')
-    # clear the consolidated_updates_list after it gotten
+    # TO DO clear the consolidated_updates_list after its retrieved
 
     # merge all the consolidated updates
     consolidated_updates_with_conflicts =  merge_diff_results(consolidated_updates_list)
@@ -113,12 +114,14 @@ async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
         "new_experiences_by_city": final_consolidated_updates["new_experiences_by_city"],
         "remove_experiences_by_city": final_consolidated_updates["remove_experiences_by_city"],
     }
-
+    #print(f"DEBUG: Payload for manage_day_wise_itinerary: {payload}")
     microservice_response = await call_microservice(
         "http://0.0.0.0:8007/manage_day_wise_itinerary",
         payload=payload
     )
+    #print(microservice_response)
     await save_user_state(req.user_id, 'raw_itinerary_response', microservice_response.get('raw_day_wise'))
+    await save_user_state(req.user_id, 'ideal_route_object', microservice_response.get('ideal_route_object'))
     return ManageDayWiseItineraryResponse(
         user_id=req.user_id,
         summarized_day_wise=microservice_response.get('summarized_day_wise')
@@ -135,12 +138,13 @@ async def get_updated_state(req: GetUpdatedStateRequest):
     if not state:
         print(f"INFO: No state found for user_id: {req.user_id}. Creating a fresh state.")
         state = await create_fresh_state(req.user_id)
-    #print(f"DEBUG: Returning current state for user_id {req.user_id}: {state}")
-
+    print(f"DEBUG: Returning current state for user_id {req.user_id}")
+    #print(state.get('ideal_route_object'))
     return GetUpdatedStateResponse(
         user_id=req.user_id,
         raw_experience_response=state.get('raw_experience_response'),
-        raw_itinerary_response=state.get('raw_itinerary_response')
+        raw_itinerary_response=state.get('raw_itinerary_response'),
+        ideal_route_object = state.get('ideal_route_object')
     )
 
 

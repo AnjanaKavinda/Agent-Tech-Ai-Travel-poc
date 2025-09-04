@@ -15,9 +15,7 @@ global_user_states = {}
 @app.post("/manage_day_wise_itinerary", response_model=TravelPlanResponse, summary="Retrieve Comprehensive Day wise Itinerary Travel Plan")
 async def plan_travel(request: TravelPlanRequest):
 
-    print(f"Received request from user: {request}")
-    import json
-    print(json.dumps(request, indent=4))
+    print(f"Received request from user: {request.user_id}")
 
     user_id = request.user_id
     user_state = global_user_states.get(user_id) or initialize_user_state()
@@ -25,24 +23,26 @@ async def plan_travel(request: TravelPlanRequest):
     # !!!!! need a thread snyc lock here to acess this sahred global state
 
 
-    # TODO: Add a processing layer to resolve  vague, fuzzy, ambiguous, unclear, or culturally dependent natural language date expressions 
-    # (e.g., "next month's 3rd Sunday") into explicit ISO 8601 format (YYYY-MM-DD) with weekday (e.g., "2026-05-17 Sunday").
-    # This will require an additional LLM inference layer integrated with Python's datetime and timezone libraries.
-    # Currently, itinerary generation is based on relative Day N references.
-
-    # NOTE: A pre-validation layer is required to ensure user-requested itinerary updates are logically and geographically feasible.
-    # Example: Reordering to visit Colombo after Berlin may be invalid if other cities in Sri Lanka or Germany are already sequenced.
-    # These types of inputs are likely the result of users testing hypothetical or intentionally unrealistic scenarios.
-
-    # NOTE : optimze the each city level update LLM call mechanism . 
-    # TO DO : support same city several times
-    # Keep the current implementation for MVP
-
     # Each segment usually corresponds to a complete country or a specific part of it.
     # It is possible for the same country to appear multiple times within the itinerary.
     # For instance, a traveler might explore southern and central Italy first,
     # then take a ship to Greece, explore Greece and nearby countries heading north,
     # before re-entering Italy to explore northern regions and finally return to central Italy.
+
+
+
+    # TODO: Add a processing layer to resolve  vague, fuzzy, ambiguous, unclear, or culturally dependent natural language date expressions 
+    # (e.g., "next month's 3rd Sunday") into explicit ISO 8601 format (YYYY-MM-DD) with weekday (e.g., "2026-05-17 Sunday").
+    # This will require an additional LLM inference layer integrated with datetime and timezone libraries.
+    # Currently, itinerary generation is based on relative Day N references.
+
+    # TODO: A pre-validation layer is required to ensure user-requested itinerary updates are logically and geographically feasible.
+    # Example: Reordering to visit Colombo after Berlin may be invalid if other cities in Sri Lanka or Germany are already sequenced.
+    # These types of inputs are likely the result of users testing hypothetical or intentionally unrealistic scenarios.
+
+    # TODO : optimze the each city level update LLM call mechanism . 
+    # TO DO : support same city several times
+    # Keep the current implementation for MVP
 
     # TODO:
     # - Implement a robust JSON parsing function to handle LLM responses, 
@@ -85,6 +85,10 @@ async def plan_travel(request: TravelPlanRequest):
             id_map, itinerary_experience_updates, new_experiences_by_city, remove_experiences_by_city,
             considerations
         )
+
+        #
+        route_optz_reslt = sanitize_route_data(route_optz_reslt)
+        #
 
         city_order = merge_city_ids(high_level_itinerary.get("segments"))
 
@@ -136,6 +140,9 @@ async def plan_travel(request: TravelPlanRequest):
         itinerary_city_updates = request.itinerary_city_updates
         new_cities_add_by_region = request.new_cities_add_by_region
         cities_remove_by_region = request.cities_remove_by_region
+        itinerary_experience_updates = request.itinerary_experience_updates
+        new_experiences_by_city = request.new_experiences_by_city
+        remove_experiences_by_city = request.remove_experiences_by_city
 
 
         new_id_map = build_location_ids_hierarchy(new_experiences_data)
@@ -154,6 +161,10 @@ async def plan_travel(request: TravelPlanRequest):
         )
 
         new_cities_order = merge_city_ids(new_high_level_itinerary.get("segments"))
+
+        #
+        route_optz_reslt = sanitize_route_data(route_optz_reslt)
+        #
 
         # make sure route_optz_reslt has only the valid cities
         if route_optz_reslt:
@@ -205,7 +216,7 @@ async def plan_travel(request: TravelPlanRequest):
     response = TravelPlanResponse(
         user_id=user_id,
         raw_day_wise=final_itinerary,
-        summarized_day_wise=" sucesss ", # can add the high level version and a summurized versions
+        summarized_day_wise=" tool report that all sucesseed ", # can add the high level version and a summurized versions as well
         raw_high_level=None,
         summarized_high_level=None,
         ideal_route_object=route_optz_reslt,
@@ -216,5 +227,5 @@ async def plan_travel(request: TravelPlanRequest):
 if __name__ == "__main__":
     import uvicorn
     # To run this file: uvicorn your_module_name:app --reload --port 8007
-
+    # Replace 'your_module_name' with the actual name of this Python file (e.g., main or api)
     uvicorn.run(app, host="0.0.0.0", port=8007)

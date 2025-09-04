@@ -13,6 +13,44 @@ app = FastAPI(
 )
 
 
+# NOTE: Why we cannot rely solely on LLM trained knowledge for experiences
+# -----------------------------------------------------------------------
+# LLMs are trained on general historical data and may not always have 
+# the most accurate, up-to-date, or location-specific information. 
+# This is especially important in the travel domain, where users expect 
+# real-time accuracy for things like ticket prices, availability, 
+# schedules, or newly opened attractions.
+#
+# Experiences in our system represent the core "things to do," such as:
+#   - Tours (e.g., walking tours, food tours)
+#   - Activities (e.g., kayaking, hiking)
+#   - Attractions (e.g., the Eiffel Tower)
+#   - Cultural events (e.g., concerts, festivals)
+#   - Hands-on experiences (e.g., cooking classes)
+#   - Points of interest (POIs)
+#
+# Since these can change frequently (new events, seasonal availability, 
+# closures, or updated pricing), we must integrate with external APIs, 
+# databases, or trusted sources — instead of depending only on static 
+# LLM knowledge — to provide users with reliable and current suggestions.
+
+# Example :
+#   User: "Find me popular nightlife activities in Tokyo this weekend."
+#
+#   Without real-time APIs (LLM-only):
+#       "Tokyo has great nightlife spots like Shinjuku Golden Gai 
+#        and Shibuya’s nightclubs."
+#       (Generic, static knowledge — lacks critical metadata such as 
+#        availability, accessibility, timing, or suitability for different groups.)
+#
+#   With real-time APIs + context retrieval:
+#       "Here are trending nightlife activities in Tokyo this weekend:
+#          - Friday: DJ event at WOMB Shibuya (tickets ¥3,500, selling fast, parking available)
+#          - Saturday: Shinjuku Golden Gai street festival (free entry, recommended for families)
+#          - Sunday: Roppongi rooftop jazz night (tickets ¥2,000, from 7 PM to 2 AM)"
+#       (Detailed, time-bound, and actionable — enriched with metadata 
+#        users actually care about.)
+
 
 class SuggestExperienceRequest(BaseModel):
     user_id: str
@@ -59,7 +97,7 @@ async def suggest_experiences(request: SuggestExperienceRequest) -> SuggestExper
     user_id = request.user_id
     queries = request.queries
     try:
-        resposne = sugget_llm_test(queries)
+        resposne = await sugget_llm_test(queries)
         #print(resposne)
         print(" suggest_experiences end ")
         response = SuggestExperienceResponse(
@@ -104,7 +142,7 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
 
     try:
         print("plan_experiences  call  1 ")
-        updated_sample_experience_data = run_llm_test(sample_experience_data, user_preferences, considerations,
+        updated_sample_experience_data = await run_llm_test(sample_experience_data, user_preferences, considerations,
                  add_experiences, remove_experiences_ids,
                  add_countries, remove_countries_ids,
                  add_regions, remove_regions_ids,
@@ -112,7 +150,7 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
         
         fixed_location_experiences, experience_ids = find_fixed_location_experiences(updated_sample_experience_data)
 
-        id_to_coords = get_id_to_coords(experience_ids, fixed_location_experiences)
+        id_to_coords = await get_id_to_coords(experience_ids, fixed_location_experiences)
 
         # Call the function to update the data
         updated_sample_experience_data = update_experience_coordinates(updated_sample_experience_data, id_to_coords)
@@ -135,7 +173,7 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
         global_user_states[user_id] = user_state
         print("plan_experiences  call  3 ")
         
-        print(json.dumps(updated_sample_experience_data, indent=4))
+        #print(json.dumps(updated_sample_experience_data, indent=4))
         response = DetailedExperiencesAgentResponse(
             user_id=user_id,
             raw_response=updated_sample_experience_data,

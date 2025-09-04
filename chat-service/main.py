@@ -128,6 +128,10 @@ async def send_chat_message(chat_input: ChatInput):
             session_states[user_id]['conversation_thread_history'] = db_record['conversation_history']
             session_states[user_id]['user_config'] = db_record['user_config']
 
+    # TODO: Implement cleanup of the global state when a user session ends.
+    # This should include:
+    #   1. Persisting the user's state to the database.
+    #   2. Clearing the user's state from the global in-memory state store.
 
     # 3. Now send user message to multi-agent LLM system
     user_session = session_states[user_id]
@@ -135,7 +139,7 @@ async def send_chat_message(chat_input: ChatInput):
     user_config = user_session["user_config"]
 
     #print(f" user id {user_id}  thread id {user_session["thread_id"]}  user_config  {user_config}")
-    print(f" user id {user_id}  thread id {user_session["thread_id"]} ")
+    #print(f" user id {user_id}  thread id {user_session["thread_id"]} ")
 
 
     raw_llm_response, prompt_list = await invoke_agent(message, user_config)

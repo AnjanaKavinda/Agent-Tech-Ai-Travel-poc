@@ -72,7 +72,8 @@ async def create_fresh_state(user_id: str) -> Dict[str, Any]:
         fresh_state = {
             "raw_experience_response": {},
             "raw_itinerary_response": {},
-            "consolidated_updates_list": []
+            "consolidated_updates_list": [],
+            "ideal_route_object": {}
         }
         user_states[user_id] = fresh_state
         print(f"DEBUG: Fresh state created for user_id: {user_id}. State: {fresh_state}")

@@ -51,7 +51,7 @@ app = FastAPI()
 @app.post("/add_to_memory")
 async def add_memory_endpoint(request: AddMemoryRequest):
     try:
-        print("called add_to_memory ")
+        #print("called add_to_memory ")
         #print(request)
         add_to_memory(memory, request.model_response, request.user_response, request.user_id, request.thread_id)
         return {"message": "Memory added successfully"}
@@ -62,10 +62,8 @@ async def add_memory_endpoint(request: AddMemoryRequest):
 @app.post("/search_memory")
 async def search_memory_endpoint(request: SearchMemoryRequest):
     try:
-        print("called search_memory ")
-        print(request.query)
+        #print("called search_memory ")
         results = search_memory(memory, request.query, request.user_id, request.thread_id)
-        print(results)
         return {"results": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to search memory: {e}")

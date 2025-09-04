@@ -11,8 +11,7 @@ import os
 load_dotenv()  # loads .env
 exp_generate = os.getenv('exp_generate')
 exp_suggeet = os.getenv('exp_suggeet')
-
-google_map_api = os.getenv('google_map_api')
+API_KEY = os.getenv('goole_map')
 
 # Import Google Gemini SDK
 from google import genai
@@ -20,7 +19,7 @@ from google.genai import types
 client_geenrae = genai.Client(api_key=exp_generate)
 client_suggeet = genai.Client(api_key=exp_suggeet)
 
-API_KEY = "google_map_api"
+
 BASE_URL = "https://places.googleapis.com/v1/places:searchText"
 
 FIELD_MASK = (
@@ -300,7 +299,7 @@ def update_experience_coordinates(experiences_data, id_to_coords):
 
 
 
-def run_llm_test(sample_experience_data, user_preferences, considerations,
+async def run_llm_test(sample_experience_data, user_preferences, considerations,
                  add_experiences, remove_experiences_ids,
                  add_countries, remove_countries_ids,
                  add_regions, remove_regions_ids,
@@ -326,7 +325,7 @@ def run_llm_test(sample_experience_data, user_preferences, considerations,
 
     try:
 
-        response = client_geenrae.aio.models.generate_content(
+        response = await client_geenrae.aio.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=inputs,
                     config=types.GenerateContentConfig(
@@ -406,7 +405,7 @@ image_urls = [
 ]
 def add_random_experience_data(data):
     """
-    Adds 'ratings', 'operating_hours', and 'images' with random data to all experiences.
+    Adds 'images' with random data to all experiences.
 
     Args:
         data (list): The list of country dictionaries.
@@ -472,14 +471,14 @@ If multiple queries are provided, merge results into a single dictionary without
 
 
 
-def sugget_llm_test(queries):
+async def sugget_llm_test(queries):
 
 
     inputs = [{"role": "user", "parts": [{"text": str(queries)}]}]
 
     try:
         print( " [sugget_llm_test]  gemini call")
-        response = client_suggeet.aio.models.generate_content(
+        response = await client_suggeet.aio.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=inputs,
                     config=types.GenerateContentConfig(
@@ -499,7 +498,7 @@ def sugget_llm_test(queries):
         return None
 
 
-# The original function provided by the user
+
 def diff_experiences_data(original, updated):
     """Compare two hierarchical travel experience datasets and return structured differences.
 

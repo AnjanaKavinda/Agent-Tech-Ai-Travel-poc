@@ -6,13 +6,9 @@ import aiohttp
 import json
 from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
 
-#from google.genai import types
-#from google import genai
-#client_qry = genai.Client(api_key=qry_key)
-
-from my_gemini_client import GeminiClient, types
-
-client_qry = GeminiClient(api_key=qry_key)
+from google.genai import types
+from google import genai
+client_qry = genai.Client(api_key=qry_key)
 
 
 MEMO_BASE_URL = "http://0.0.0.0:8009"
@@ -28,9 +24,7 @@ async def add_to_memory_fun(model_response: str, user_response: str, user_id, th
     Returns:
         Dict[str, Any]: A dictionary containing the API's response.
     """
-    print(" add_to_memory  [call]")
-    print( " PLACEHOLDE ACTIVATED> REMOVE THIS LATER !!!!!!!!!!!")
-    return None
+
     endpoint = f"{MEMO_BASE_URL}/add_to_memory"
     payload = {
         "model_response": model_response,
@@ -61,7 +55,7 @@ async def search_memory_fun(queries, user_id, thread_id):
     Returns:
         Dict[str, Any]: A dictionary containing the search results from the API.
     """
-    print(" search_memory  [call]")
+    #print(" search_memory  [call]")
     endpoint = f"{MEMO_BASE_URL}/search_memory"
     payload = {
         "query": queries,
@@ -69,9 +63,6 @@ async def search_memory_fun(queries, user_id, thread_id):
         "thread_id": thread_id
     }
 
-    print( " PLACEHOLDE ACTIVATED> REMOVE THIS LATER !!!!!!!!!!!")
-    return {" The Database simply dont ahve enough user data to decide. "}
-    return None
 
     async with aiohttp.ClientSession() as session:
         try:
@@ -106,8 +97,7 @@ def save_conversation_thread_to_db(user_id, thread_id, conversation_history, use
 
 def connect_database_and_get_a_thread_id():
     # Dummy implementation, replace with real DB logic
-    import uuid
-    #return str(uuid.uuid4())
+
     return '51'
 
 def populate_config_for_this_user(user_id, config_for_this_user):
@@ -118,7 +108,7 @@ def populate_config_for_this_user(user_id, config_for_this_user):
 
 
 
-def generate_follow_up_queries(user_messge, last_reply, user_profile):
+async def generate_follow_up_queries(user_messge, last_reply, user_profile):
     """
     Generate exactly 4 follow-up queries based on the supervisor's last reply
     and the user's travel-related profile/preferences.
@@ -146,7 +136,7 @@ def generate_follow_up_queries(user_messge, last_reply, user_profile):
 
     try:
 
-        response = client_qry.models.generate_content(
+        response = await client_qry.aio.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=input_message,
                     config=types.GenerateContentConfig(
@@ -159,6 +149,7 @@ def generate_follow_up_queries(user_messge, last_reply, user_profile):
         if response.candidates:
             raw_response = response.candidates[0].content.parts[0].text
             parsed = json.loads(raw_response)
+            parsed = parsed.get("follow_up_queries", [])
             print(' RMEMEBR TP REMOVE THIS')
             print(parsed)
             return parsed
@@ -272,6 +263,26 @@ def simplify_itinerary(itinerary_dict):
 BASE_URL = "http://0.0.0.0:8005"  # replace with your server URL
 
 async def call_suggest_experience(user_id, queries):
+    """
+    Call the external `/suggest_experience` API endpoint to retrieve
+    personalized experience suggestions for a given user.
+
+    This function sends a JSON payload containing the user ID and a list
+    of query strings, then returns the parsed JSON response from the API.
+
+    Args:
+        user_id (str):
+            Unique identifier of the user for whom to fetch experience 
+            suggestions.
+        queries (list[str]):
+            A collection of query terms or objects representing the 
+            user's search intent.
+
+    Returns:
+        dict:
+            Parsed JSON response from the `/suggest_experience` microservice endpoint
+
+    """
     payload = {"user_id": user_id, "queries": queries}
 
     async with aiohttp.ClientSession() as session:
@@ -280,7 +291,45 @@ async def call_suggest_experience(user_id, queries):
             return await response.json()
         
 async def call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids):
-    
+    """
+    Call the `/plan_experiences` API endpoint to update or refine a 
+    user's personalized travel plan.
+
+    This function sends a JSON payload containing the user's ID, 
+    preferences, considerations, and modifications to their plan 
+    (such as adding or removing experiences, countries, regions, or cities). 
+    The microservice then returns the updated plan as a JSON response.
+
+    Args:
+        user_id (str):
+            Unique identifier of the user whose travel plan is being updated.
+        user_preferences (list[str]):
+            Structured preferences for the user (e.g., budget, interests).
+        considerations (list[str]):
+            Additional planning considerations (e.g., accessibility, 
+            travel companions).
+        add_experiences (list[str]):
+            List of experiences to add to the user's plan.
+        remove_experiences_ids (list[str]):
+            IDs of experiences to remove from the user's plan.
+        add_countries (list[str]):
+            Country codes or names to add to the user's travel plan.
+        remove_countries_ids (list[str]):
+            IDs of countries to remove from the user's plan.
+        add_regions (list[str]):
+            Region identifiers to add.
+        remove_regions_ids (list[str]):
+            Region identifiers to remove.
+        add_cities (list[str]):
+            City identifiers to add.
+        remove_cities_ids (list[str]):
+            City identifiers to remove.
+
+    Returns:
+        dict:
+            Parsed JSON response from the `/plan_experiences` microservice, 
+             containing the updated travel plan.
+    """
     payload = {
         "user_id": user_id,
         "user_preferences": user_preferences,
@@ -302,6 +351,38 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
 
 
 async def call_manage_day_wise_itinerary(user_id, considerations, user_starting_location, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates):
+    """
+    Call the `/manage_day_wise_itinerary` API endpoint to update and 
+    manage a user's travel itinerary on a day-by-day basis.
+
+    This function sends a JSON payload containing the user's ID, 
+    starting location, considerations, and granular updates to the 
+    itinerary (countries, regions, cities, and experiences). The 
+    microservice processes the request and returns an updated 
+    day-wise itinerary.
+
+    Args:
+        user_id (str ):
+            Unique identifier of the user whose itinerary is being managed.
+        considerations (list[str])):
+            Additional planning factors (e.g., time constraints, budget, 
+            accessibility).
+        user_starting_location (list[str])):
+            The location (city/coordinates) where the itinerary begins.
+        itinerary_country_updates (list[str]):
+            Country-level updates (e.g., countries for certain days).
+        itinerary_region_updates (list[str]):
+            Region-level updates to the day-wise itinerary.
+        itinerary_city_updates (list[str]):
+            City-level updates to the day-wise itinerary.
+        itinerary_experience_updates (list[str]):
+            Experience-level updates (e.g., activities, tours) for specific days.
+
+    Returns:
+        dict:
+            Parsed JSON response from the `/manage_day_wise_itinerary` 
+            microservice, typically containing the updated day-wise plan.
+    """
     payload = {
         "user_id": user_id,
         "user_starting_location": user_starting_location,
@@ -324,11 +405,14 @@ async def call_get_updated_state(user_id, user_config):
         async with session.post(f"{BASE_URL}/get_updated_state", json=payload) as resp:
             resp.raise_for_status()
             response = await resp.json()
-
+    print("got the response")
+    #print(response)
+    #print("got the response")
     user_config['experiences'] = response.get('raw_experience_response')
     user_config['itinerary'] = response.get('raw_itinerary_response')
     travel_data_objects = {}
     travel_data_objects['experiences_object'] = response.get('raw_experience_response', [])
     travel_data_objects['day_wise_itinerary_object'] = response.get('raw_itinerary_response',  {})
-
+    travel_data_objects['ideal_route_object'] = response.get('ideal_route_object',  {})
+    
     return user_config, travel_data_objects
