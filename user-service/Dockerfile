@@ -1,29 +1,22 @@
-FROM python:3.9-slim-buster
+# Python service Dockerfile (use this for each service)
+FROM mirror.gcr.io/library/python:3.11-slim
 
 WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
 
-COPY shared /app/shared
-COPY user-service/requirements.txt .
+# OS deps (if you need others, add here)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    unixodbc-dev \
-    # Replace with your specific ODBC driver for MSSQL if not 17:
-    # wget https://packages.microsoft.com/config/debian/10/prod.list -O /etc/apt/sources.list.d/mssql-release.list \
-    # curl https://packages.microsoft.com/keys/microsoft.asc | apt-key add - \
-    # apt-get update \
-    # ACCEPT_EULA=Y apt-get install -y msodbcsql17 mssql-tools \
-    # rm -rf /var/lib/apt/lists/*
-    # Or, simpler for local testing if you don't need the exact driver:
-    # unixodbc-dev
-    # This part depends on your host OS and Docker environment for pyodbc
-    # Often, python:3.9-buster is enough if pyodbc is built against default libs.
-    # For production, ensure the correct driver is installed within the container.
-    && pip install --no-cache-dir -r requirements.txt \
-    && rm -rf /var/lib/apt/lists/*
+    build-essential curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
-COPY user-service/main.py .
-COPY user-service/models.py .
-COPY user-service/db.py .
+# Copy requirements first (path is relative to the build context!)
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-EXPOSE 8002
+# Copy the rest of the service code
+COPY . .
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8002"]
+# Default command — your compose will override for migrations if needed
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

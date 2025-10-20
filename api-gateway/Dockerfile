@@ -1,11 +1,12 @@
-# Dockerfile
-FROM nginx:stable-alpine
+# api-gateway/Dockerfile
+FROM nginx:1.27-alpine
 
-# Copy your Nginx configuration
-COPY ./nginx/gateway.conf /etc/nginx/conf.d/default.conf
+# Make runtime dirs and own them
+RUN mkdir -p /var/cache/nginx /var/run/nginx /var/log/nginx /run \
+ && chown -R nginx:nginx /var/cache/nginx /var/run/nginx /var/log/nginx /run
 
-# Expose port 80 (where Nginx listens internally)
+COPY nginx.conf /etc/nginx/nginx.conf
+
+USER nginx
 EXPOSE 80
-
-# Command to run Nginx (default for nginx image)
-CMD ["nginx", "-g", "daemon off;"]
+# default CMD from base image: nginx -g 'daemon off;'

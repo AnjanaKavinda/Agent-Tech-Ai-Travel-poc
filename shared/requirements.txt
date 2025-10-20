@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+httpx
+pydantic
+SQLAlchemy[asyncio]
+asyncpg
+alembic
+redis
+python-dotenv

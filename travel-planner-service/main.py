@@ -1,154 +1,349 @@
-# main.py
-from fastapi import FastAPI
-from models import (
-    SuggestExperienceRequest, SuggestExperienceResponse,
-    PlanExperienceRequest, PlanExperienceResponse,
-    ManageDayWiseItineraryRequest, ManageDayWiseItineraryResponse,
-    GetUpdatedStateResponse, GetUpdatedStateRequest
+from __future__ import annotations
+import os, asyncio, json
+from typing import Dict, Any, Optional, List, Callable
+
+import httpx
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+from redis import asyncio as redis_async  # ✅ Python 3.11 safe
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Optional LLM (safe if lib or key missing)
+# ──────────────────────────────────────────────────────────────────────────────
+USE_LLM = os.getenv("PLANNER_USE_LLM", "0").lower() in {"1", "true", "yes", "on"}
+try:
+    from google.genai import AsyncClient as GenAIAsyncClient  # type: ignore
+except Exception:
+    GenAIAsyncClient = None  # type: ignore
+GENAI_API_KEY = os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_GEMINI_API_KEY", "")
+
+try:
+    import utilities as planner_utils
+except Exception:
+    planner_utils = None
+
+try:
+    import utilit_system_instructions_schemas as sys_prompts
+except Exception:
+    sys_prompts = None
+
+def _get_system_prompt() -> str:
+    if sys_prompts and hasattr(sys_prompts, "PLANNER_SYSTEM_PROMPT"):
+        return sys_prompts.PLANNER_SYSTEM_PROMPT
+    return (
+        "You are an expert travel planner. Return only JSON "
+        "{'itinerary':[{'day':1,'start_time':'09:00','end_time':'11:00','title':'...','location':'<city>','tags':['sightseeing'|'dining']}]} "
+    )
+
+def _coerce_json(txt: str) -> Dict[str, Any]:
+    import re, json as _j
+    s = re.sub(r"^```json|```$", "", txt.strip(), flags=re.MULTILINE).strip()
+    return _j.loads(s)
+
+class ServiceClient:
+    def __init__(self, base_url: str, default_headers: Optional[Dict[str, str]] = None):
+        self.base_url = base_url.rstrip("/")
+        self.default_headers = default_headers or {}
+
+    async def post_json(
+        self, path: str, json: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[httpx.Timeout] = None,
+        retries: int = 2, backoff: float = 0.4
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        headers = {**self.default_headers, **(extra_headers or {})}
+        timeout = timeout or httpx.Timeout(8.0, connect=2.0)
+        last_err = None
+        async with httpx.AsyncClient(timeout=timeout) as cli:
+            for attempt in range(retries + 1):
+                try:
+                    r = await cli.post(url, json=json, headers=headers)
+                    r.raise_for_status()
+                    return r.json()
+                except Exception as e:
+                    last_err = e
+                    await asyncio.sleep(backoff * (2**attempt))
+        raise HTTPException(502, f"downstream_error:{type(last_err).__name__}:{last_err}")
+
+try:
+    from db import get_session
+    from repo import insert_itinerary, bulk_insert_items
+except Exception:
+    from db import get_session           # type: ignore
+    from repo import insert_itinerary, bulk_insert_items  # type: ignore
+
+app = FastAPI(
+    title="travel-planner-service",
+    version="3.1.1",
+    root_path=os.getenv("ROOT_PATH", "/planner")
 )
-from utils import call_microservice, save_user_state, get_user_state, create_fresh_state, merge_diff_results, clean_conflicts_with_truth, save_user_state_changes
 
-app = FastAPI(title="Stateful Async API")
+SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
+HEADERS = {"X-Service-Auth": SERVICE_TOKEN}
 
-# ---------------------------
-# 1. Suggest Experience Endpoint
-# ---------------------------
-@app.post("/suggest_experience", response_model=SuggestExperienceResponse)
-async def suggest_experience(req: SuggestExperienceRequest):
-    print("DEBUG: /suggest_experience endpoint called.")
-    #print(f"DEBUG: Request payload for suggest_experience: {req.model_dump()}")
+SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://sightseeing-service:8000")
+DINING_URL      = os.getenv("DINING_URL", "http://dining-service:8000")
+TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://transport-service:8000")
 
-    microservice_response = await call_microservice(
-        "http://0.0.0.0:8006/suggest_experiences",
-        payload=req.model_dump()
-    )
-    print("DEBUG: call to microservice /suggest_experiences completed.")
-    return SuggestExperienceResponse(**microservice_response)
+sight_cli = ServiceClient(SIGHTSEEING_URL, HEADERS)
+dining_cli = ServiceClient(DINING_URL, HEADERS)
+transport_cli = ServiceClient(TRANSPORT_URL, HEADERS)
+
+RESULT_LIMIT = int(os.getenv("RESULT_LIMIT","12"))
+MAX_PARALLEL_CALLS = int(os.getenv("MAX_PARALLEL_CALLS","4"))
+PER_CALL_TIMEOUT_SECS = float(os.getenv("PER_CALL_TIMEOUT_SECS","10.0"))
+
+REDIS_URL = os.getenv("REDIS_URL", "")
+_redis: Optional[redis_async.Redis] = None
+
+async def _get_redis() -> Optional[redis_async.Redis]:
+    global _redis
+    if not REDIS_URL:
+        return None
+    if _redis is None:
+        _redis = redis_async.from_url(REDIS_URL, decode_responses=True)
+    return _redis
+
+async def cache_get(k: str) -> Optional[str]:
+    r = await _get_redis()
+    return await r.get(k) if r else None
+
+async def cache_set(k: str, v: str, ttl: int = 600):
+    r = await _get_redis()
+    if r:
+        await r.set(k, v, ex=ttl)
+
+@app.on_event("shutdown")
+async def shutdown():
+    global _redis
+    if _redis:
+        try:
+            _redis.close()
+        finally:
+            _redis = None
+
+class PlannerRequest(BaseModel):
+    user_id: str
+    origin: Optional[str] = None
+    destination: Optional[str] = None
+    depart_date: Optional[str] = None
+    return_date: Optional[str] = None
+    pax: int = 1
+    budget: Optional[float] = None
+    prefs: Dict[str, Any] = Field(default_factory=dict)
+    experience_queries: List[str] = Field(default_factory=list)
+
+class ItineraryItem(BaseModel):
+    day: int
+    start_time: str
+    end_time: str
+    title: str
+    location: str
+    tags: List[str] = Field(default_factory=list)
+    meta: Dict[str, Any] = Field(default_factory=dict)
+
+class PlannerResponse(BaseModel):
+    itinerary: List[ItineraryItem] = Field(default_factory=list)
+    errors: Dict[str, str] = Field(default_factory=dict)
+
+@app.get("/health")
+async def health(): return {"status":"ok"}
+
+def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    if isinstance(raw, dict) and "results" in raw:
+        raw_list = raw.get("results") or []
+    elif isinstance(raw, list):
+        raw_list = raw
+    else:
+        raw_list = []
+    for r in raw_list:
+        title = r.get("title") or r.get("name") or "Sight"
+        tags  = [t.lower() for t in (r.get("tags") or [])]
+        if "sightseeing" not in tags: tags.append("sightseeing")
+        items.append({
+            "id": r.get("id") or r.get("place_id") or title.lower(),
+            "title": title,
+            "score": float(r.get("score") or r.get("rating") or 0.0),
+            "location": city,
+            "tags": tags,
+            "meta": r,
+        })
+    return items
+
+def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit: int) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    restaurants = (resp or {}).get("restaurants") or []
+    for city_block in restaurants:
+        rec = (city_block or {}).get("recommendations") or {}
+        for bucket in ("breakfast", "lunch", "dinner"):
+            for r in rec.get(bucket, [])[:limit]:
+                title = r.get("name") or "Restaurant"
+                out.append({
+                    "id": r.get("Maps_url") or title.lower(),
+                    "title": title,
+                    "score": float(r.get("rating") or 0.0),
+                    "location": city,
+                    "tags": ["dining"],
+                    "meta": {
+                        "type": r.get("type"), "price": r.get("price"), "address": r.get("address"),
+                        "lat": r.get("location_latitude"), "lng": r.get("location_longitude"),
+                        "phone": r.get("phone_number"), "url": r.get("business_url"),
+                        "maps": r.get("Maps_url"), "bucket": bucket,
+                        "open_hours": r.get("open_hours"), "details": r.get("details"),
+                        "description": r.get("description"),
+                    }
+                })
+    seen, dedup = set(), []
+    for it in out:
+        k = it["id"]
+        if k in seen: continue
+        seen.add(k); dedup.append(it)
+    return dedup[:limit]
+
+@app.post("/plan_experience", response_model=PlannerResponse)
+async def plan_experience(req: PlannerRequest,
+                          idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")):
+    if not req.destination:
+        raise HTTPException(400, "destination_required")
+
+    city = req.destination
+    timeout = httpx.Timeout(float(os.getenv("PER_CALL_TIMEOUT_SECS","10.0")), connect=2.0)
+    headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+    sem = asyncio.Semaphore(int(os.getenv("MAX_PARALLEL_CALLS","4")))
+
+    async def _post(cli: ServiceClient, path: str, payload: Dict[str, Any]):
+        async with sem:
+            return await cli.post_json(path, json=payload, extra_headers=headers, timeout=timeout)
+
+    fan_key = f"planner:fan:v2:{city}:{hash(json.dumps(req.prefs, sort_keys=True))}:{int(os.getenv('RESULT_LIMIT','12'))}"
+    cached = await cache_get(fan_key)
+    if cached:
+        try:
+            fanout = json.loads(cached)
+            sights_items, dining_items = fanout.get("sights", []), fanout.get("dining", [])
+        except Exception:
+            sights_items = dining_items = []
+    else:
+        sight_payload = {"city": city, "prefs": req.prefs, "limit": min(int(os.getenv('RESULT_LIMIT','12')), 12)}
+        dining_payload = {
+            "locations": [{
+                "city": city,
+                "in_date": req.depart_date or "2025-01-01",
+                "out_date": req.return_date or (req.depart_date or "2025-01-01"),
+            }],
+            "user_preferences": {
+                "diet": req.prefs.get("diet") if isinstance(req.prefs.get("diet"), list) else None,
+                "cuisine": req.prefs.get("cuisine") if isinstance(req.prefs.get("cuisine"), list) else None,
+                "extra_preferences": req.prefs.get("extra_preferences") if isinstance(req.prefs.get("extra_preferences"), dict) else None
+            }
+        }
+        tasks = {
+            "sights_raw": asyncio.create_task(_post(sight_cli, "/search", sight_payload)),
+            "dining_raw": asyncio.create_task(_post(dining_cli, "/suggest", dining_payload)),
+        }
+        results, _ = await _gather(tasks)
+        sights_items = _normalize_sight_items(results.get("sights_raw"), city)
+        dining_items = _normalize_dining_items_from_suggest(results.get("dining_raw") or {}, city, min(int(os.getenv('RESULT_LIMIT','12')), 12))
+        await cache_set(fan_key, json.dumps({"sights": sights_items, "dining": dining_items}), ttl=300)
+
+    merged = _call_or_fallback("merge_deduplicate_items", planner_utils, [sights_items, dining_items], _merge_dedupe_fallback)
+    merged = _call_or_fallback("clamp_budget", planner_utils, [merged, req.budget], lambda items, budget: items)
+    ranked = _call_or_fallback("score_and_rank_results", planner_utils, [merged, req.prefs], _rank_fallback)
+    top    = _call_or_fallback("select_top_k", planner_utils, [ranked, min(int(os.getenv('RESULT_LIMIT','12')), 12)], lambda items, k: items[:k])
+
+    itinerary = await _compose_day_one(city, top[:8])
+    if not itinerary:
+        itinerary = _fallback_day_one(city, top)
+
+    try:
+        async with get_session() as s:
+            it_id = await insert_itinerary(s, req.user_id, city, req.model_dump())
+            await bulk_insert_items(s, it_id, [i.model_dump() for i in itinerary])
+            await s.commit()
+    except Exception as e:
+        print("planner db error:", e)
+
+    try:
+        asyncio.create_task(_post(transport_cli, "/manage_day_wise_itinerary", {
+            "user_id": req.user_id, "city": city,
+            "items": [{"title": i.title, "day": i.day, "tags": i.tags} for i in itinerary]
+        }))
+    except Exception:
+        pass
+
+    return PlannerResponse(itinerary=itinerary, errors={})
+
+async def _gather(tasks: Dict[str, asyncio.Task]) -> tuple[Dict[str, Any], Dict[str, str]]:
+    res, errs = {}, {}
+    for name, t in tasks.items():
+        try:
+            res[name] = await t
+        except Exception as e:
+            errs[name] = str(e)
+    return res, errs
+
+def _call_or_fallback(name: str, mod, args: List[Any], fb: Callable):
+    if mod and hasattr(mod, name):
+        return getattr(mod, name)(*args)
+    return fb(*args)
+
+def _merge_dedupe_fallback(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out, seen = [], set()
+    for g in groups:
+        for it in g or []:
+            key = str(it.get("id") or "").strip() or (it.get("title","").strip().lower())
+            if key in seen: continue
+            seen.add(key); out.append(it)
+    return out
+
+def _rank_fallback(items: List[Dict[str, Any]], prefs: Dict[str, Any] | None = None) -> List[Dict[str, Any]]:
+    iz = []
+    for it in items:
+        it2 = dict(it); it2["rank_score"] = float(it.get("score") or 0.0)
+        iz.append(it2)
+    iz.sort(key=lambda x: (x.get("rank_score",0.0), x.get("score",0.0), x.get("title","")), reverse=True)
+    return iz
+
+async def _compose_day_one(city: str, items: List[Dict[str, Any]]) -> List[ItineraryItem] | None:
+    # Optional LLM path (safe)
+    if not (USE_LLM and GENAI_API_KEY and GenAIAsyncClient is not None):
+        return None
+
+    client = GenAIAsyncClient(api_key=GENAI_API_KEY)
+    try:
+        model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+        prompt = f"""{_get_system_prompt()}
+City: {city}
+Candidates: {json.dumps(items)}
+Return ONLY JSON:
+{{"itinerary":[{{"day":1,"start_time":"09:00","end_time":"11:00","title":"...", "location":"{city}","tags":["sightseeing"]}},{{"day":1,"start_time":"12:30","end_time":"13:30","title":"...", "location":"{city}","tags":["dining"]}}]}}
+"""
+        # ✅ use the same `client` you instantiated above
+        resp = await client.models.generate_content(model=model_name, contents=[prompt])
+        text = getattr(resp, "text", None)
+        if not text:
+            cand0 = (getattr(resp, "candidates", None) or [{}])[0]
+            text = (cand0.get("content", {}).get("parts", [{}])[0].get("text"))
+
+        data = _coerce_json(text or "{}")
+        its = data.get("itinerary") or []
+        return [ItineraryItem(**i) for i in its if isinstance(i, dict)]
+    except Exception:
+        return None
+    finally:
+        try:
+            await client.close()
+        except Exception:
+            pass
 
 
 
-# ---------------------------
-# 2. Plan Experience Endpoint
-# ---------------------------
-@app.post("/plan_experiences", response_model=PlanExperienceResponse)
-async def plan_experience(req: PlanExperienceRequest):
-    print("DEBUG: /plan_experiences endpoint called.")
-    #print(f"DEBUG: Request payload for plan_experiences: {req}")
-
-    state = get_user_state(req.user_id)
-    if not state:
-        print(f"INFO: No state found for user_id: {req.user_id}. Creating a fresh state.")
-        state = await create_fresh_state(req.user_id)
-
-    print(f"DEBUG: Calling microservice to plan experiences for user_id: {req.user_id}")
-    microservice_response = await call_microservice(
-        "http://0.0.0.0:8006/plan_experiences",
-        payload=req.model_dump()
-    )
-    print("DEBUG: Microservice response received.")
-    #print(f"DEBUG: Microservice response content: {microservice_response}")
-
-    # Correctly save the raw experience response using the key 'raw_response'
-    raw_response_data = microservice_response.get('raw_response')
-    await save_user_state(req.user_id, 'raw_experience_response', raw_response_data)
-    print(f"INFO: Saved 'raw_experience_response' to state for user_id: {req.user_id}")
-    
-    # Correctly save the consolidated updates list
-    updates_list = microservice_response.get('updates')
-    if updates_list is not None:
-        await save_user_state_changes(req.user_id, 'consolidated_updates_list', updates_list)
-        print(f"INFO: Appended updates to 'consolidated_updates_list' for user_id: {req.user_id}")
-    
-    # Get the updated state to confirm the save was successful
-    updated_state = get_user_state(req.user_id)
-    #print(f"DEBUG: Current state after saving: {updated_state}")
-    
-    # Correctly extract the summarized response for the API response
-    summarized_response = microservice_response.get('summarized_response')
-    print(f"DEBUG: Returning PlanExperienceResponse for user_id: {req.user_id}")
-    return PlanExperienceResponse(
-        user_id=req.user_id,
-        summarized_experience_response=summarized_response
-    )
-
-
-
-# ---------------------------
-# 3. Manage Day-Wise Itinerary Endpoint
-# ---------------------------
-@app.post("/manage_day_wise_itinerary", response_model=ManageDayWiseItineraryResponse)
-async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
-    print("DEBUG: /manage_day_wise_itinerary endpoint called.")
-
-    state = get_user_state(req.user_id)
-
-    updated_experiences_data = state.get('raw_experience_response')
-    consolidated_updates_list = state.get('consolidated_updates_list')
-    # TO DO clear the consolidated_updates_list after its retrieved
-
-    # merge all the consolidated updates
-    consolidated_updates_with_conflicts =  merge_diff_results(consolidated_updates_list)
-
-    # Run the function to clean the conflicts
-    final_consolidated_updates = clean_conflicts_with_truth(consolidated_updates_with_conflicts, updated_experiences_data)
-
-
-    payload = {
-        "user_id" : req.user_id,
-        "starting_location": req.user_starting_location,
-        "considerations": req.considerations,
-        "experiences": updated_experiences_data,
-        "accomodations": [],
-        "dinning": [],
-        "flightis": [],
-        "itinerary_country_updates": req.itinerary_country_updates,
-        "new_countries_add": final_consolidated_updates["new_countries_add"],
-        "countries_remove": final_consolidated_updates["countries_remove"],
-        "itinerary_region_updates": req.itinerary_region_updates,
-        "new_regions_add_by_country": final_consolidated_updates["new_regions_add_by_country"],
-        "regions_remove_by_country": final_consolidated_updates["regions_remove_by_country"],
-        "itinerary_city_updates": req.itinerary_city_updates,
-        "new_cities_add_by_region": final_consolidated_updates["new_cities_add_by_region"],
-        "cities_remove_by_region": final_consolidated_updates["cities_remove_by_region"],
-        "itinerary_experience_updates": req.itinerary_experience_updates,
-        "new_experiences_by_city": final_consolidated_updates["new_experiences_by_city"],
-        "remove_experiences_by_city": final_consolidated_updates["remove_experiences_by_city"],
-    }
-    #print(f"DEBUG: Payload for manage_day_wise_itinerary: {payload}")
-    microservice_response = await call_microservice(
-        "http://0.0.0.0:8007/manage_day_wise_itinerary",
-        payload=payload
-    )
-    #print(microservice_response)
-    await save_user_state(req.user_id, 'raw_itinerary_response', microservice_response.get('raw_day_wise'))
-    await save_user_state(req.user_id, 'ideal_route_object', microservice_response.get('ideal_route_object'))
-    return ManageDayWiseItineraryResponse(
-        user_id=req.user_id,
-        summarized_day_wise=microservice_response.get('summarized_day_wise')
-    )
-
-
-# ---------------------------
-# 4. Get Updated State Endpoint
-# ---------------------------
-@app.post("/get_updated_state", response_model=GetUpdatedStateResponse)
-async def get_updated_state(req: GetUpdatedStateRequest):
-    print("DEBUG: /get_updated_state endpoint called.")
-    state = get_user_state(req.user_id)
-    if not state:
-        print(f"INFO: No state found for user_id: {req.user_id}. Creating a fresh state.")
-        state = await create_fresh_state(req.user_id)
-    print(f"DEBUG: Returning current state for user_id {req.user_id}")
-    #print(state.get('ideal_route_object'))
-    return GetUpdatedStateResponse(
-        user_id=req.user_id,
-        raw_experience_response=state.get('raw_experience_response'),
-        raw_itinerary_response=state.get('raw_itinerary_response'),
-        ideal_route_object = state.get('ideal_route_object')
-    )
-
-
-# --- Uvicorn Server Runner ---
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8005)
+def _fallback_day_one(city: str, items: List[Dict[str, Any]]) -> List[ItineraryItem]:
+    sight = next((x for x in items if "sightseeing" in [t.lower() for t in x.get("tags", [])]), None) or (items[0] if items else None)
+    dine  = next((x for x in items if "dining" in [t.lower() for t in x.get("tags", [])]), None)
+    out: List[ItineraryItem] = []
+    if sight: out.append(ItineraryItem(day=1,start_time="09:00",end_time="11:00",title=sight.get("title","Sight"),location=city,tags=["sightseeing"]))
+    if dine:  out.append(ItineraryItem(day=1,start_time="12:30",end_time="13:30",title=dine.get("title","Lunch"),location=city,tags=["dining"]))
+    return out

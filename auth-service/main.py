@@ -134,6 +134,10 @@ class UpdateResponse(BaseModel):
 
 # --- Auth Service Endpoints ---
 
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
 @app.post("/auth_service/register", response_model=RegisterResponse, status_code=status.HTTP_200_OK)
 async def register(request: Union[RegisterRequestEmail, RegisterRequestSocial]):
     now = datetime.utcnow()

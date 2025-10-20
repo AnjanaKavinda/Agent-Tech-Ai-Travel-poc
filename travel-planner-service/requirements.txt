@@ -1,4 +1,13 @@
+aiohttp
 fastapi
 uvicorn[standard]
-aiohttp
-asyncio
+httpx
+pydantic
+pydantic-settings
+SQLAlchemy[asyncio]
+asyncpg
+alembic
+redis
+python-dotenv
+psycopg2-binary
+google-genai

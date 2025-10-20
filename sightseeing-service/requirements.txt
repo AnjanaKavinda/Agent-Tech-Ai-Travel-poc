@@ -1,4 +1,13 @@
+
+google-genai
+python-dotenv
+
 fastapi
 uvicorn[standard]
-google-genai
+httpx
+pydantic
+SQLAlchemy[asyncio]
+asyncpg
+alembic
+redis
 python-dotenv

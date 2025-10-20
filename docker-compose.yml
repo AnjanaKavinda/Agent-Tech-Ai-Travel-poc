@@ -1,189 +1,182 @@
-version: '3.8'
+# ──────────────────────────────────────────────────────────────────────────────
+# Reusable snippets
+# ──────────────────────────────────────────────────────────────────────────────
+x-healthcheck: &default-healthcheck
+  test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
+  interval: 5s
+  timeout: 3s
+  retries: 20
+  start_period: 10s
 
+x-python-service: &python-service
+  restart: unless-stopped
+  networks: [app-net]
+
+# Common DB URLs
+x-db-async-env: &db_async_env
+  SQLALCHEMY_DATABASE_URL: postgresql+asyncpg://app:app@user-db:5432/travel
+  DATABASE_URL:            postgresql+asyncpg://app:app@user-db:5432/travel
+
+x-db-sync-env: &db_sync_env
+  SQLALCHEMY_DATABASE_URL: postgresql+psycopg2://app:app@user-db:5432/travel
+  DATABASE_URL:            postgresql+psycopg2://app:app@user-db:5432/travel
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Services
+# ──────────────────────────────────────────────────────────────────────────────
 services:
-  auth-service:
-    build:
-      context: .
-      dockerfile: auth-service/Dockerfile
-    ports:
-      - "8001:8001"
-    volumes:
-      - ./auth-service:/app
-      - ./shared:/app/shared # Mount shared utilities
-    env_file:
-      - ./.env
-    environment:
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
-      - JWT_ALGORITHM=${JWT_ALGORITHM}
-      - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES}
-      - AZURE_AD_B2C_TENANT_NAME=${AZURE_AD_B2C_TENANT_NAME}
-      - AZURE_AD_B2C_CLIENT_ID=${AZURE_AD_B2C_CLIENT_ID}
-      - AZURE_AD_B2C_POLICY_SIGNUP_SIGNIN=${AZURE_AD_B2C_POLICY_SIGNUP_SIGNIN}
-      # - AUTH_DB_CONNECTION_STRING=${AUTH_DB_CONNECTION_STRING} # Uncomment if auth-service uses a database
-
-  user-service:
-    build:
-      context: .
-      dockerfile: user-service/Dockerfile
-    ports:
-      - "8002:8002"
-    volumes:
-      - ./user-service:/app
-      - ./shared:/app/shared
-    env_file:
-      - ./.env
-    environment:
-      - USER_DB_CONNECTION_STRING=${USER_DB_CONNECTION_STRING} # For local SQLite or Azure SQL
-    depends_on:
-      - auth-service # user-service might need auth-service for certain validations or for internal user lookups
-
+  # ---------------------- Public Edge (NGINX) ----------------------
   api-gateway:
+    <<: *python-service
     build:
-      context: .
-      dockerfile: api-gateway/Dockerfile
-    ports:
-      - "80:80" # Expose gateway port 80 to host machine port 80
-    volumes:
-      - ./nginx/gateway.conf:/etc/nginx/conf.d/default.conf:ro
-    env_file:
-      - ./.env
-    environment:
-      - AUTH_SERVICE_URL=http://auth-service:8001
-      - USER_SERVICE_URL=http://user-service:8002
-      - CHAT_SERVICE_URL=http://chat-service:8003
-      - TRAVEL_PLANNER_SERVICE_URL=http://travel-planner-service:8004
-      - FLIGHT_SERVICE_URL=http://flight-service:8005
-      - ACCOMMODATION_SERVICE_URL=http://accommodation-service:8006
-      - SIGHTSEEING_SERVICE_URL=http://sightseeing-service:8007
-      - DINING_SERVICE_URL=http://dining-service:8008
-      - TRANSPORT_SERVICE_URL=http://transport-service:8009
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY} # Gateway needs to decode/verify JWTs
-      - JWT_ALGORITHM=${JWT_ALGORITHM}
+      context: ./api-gateway
+    ports: ["8080:80"]
     depends_on:
-      - auth-service
-      - user-service
-      - chat-service
-      - travel-planner-service
-      - flight-service
-      - accommodation-service
-      - sightseeing-service
-      - dining-service
-      - transport-service
+      chat-service:            { condition: service_healthy }
+      travel-planner-service:  { condition: service_healthy }
+      dining-service:          { condition: service_healthy }
+      sightseeing-service:     { condition: service_started }
+      transport-service:       { condition: service_healthy }
 
-  chat-service:
-    build:
-      context: .
-      dockerfile: chat-service/Dockerfile
-    ports:
-      - "8003:8003"
-    volumes:
-      - ./chat-service:/app
-      - ./shared:/app/shared
-    env_file:
-      - ./.env
+  # ---------------------- DB & Cache ----------------------
+  user-db:
+    image: postgres:15-alpine
     environment:
-      - TRAVEL_PLANNER_SERVICE_URL=http://travel-planner-service:8004
+      POSTGRES_DB: travel
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    ports: ["5432:5432"]
+    networks: [app-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d travel || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["6379:6379"]
+    networks: [app-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  # ---------------------- Migrations (SYNC driver) ----------------------
+  chat-migrations:
+    build:
+      context: ./chat-service
+    working_dir: /app
+    environment:
+      <<: *db_sync_env
+    command: sh -lc "alembic -c alembic.ini upgrade head"
     depends_on:
-      - travel-planner-service
+      user-db: { condition: service_healthy }
+    networks: [app-net]
+
+  planner-migrations:
+    build:
+      context: ./travel-planner-service
+    working_dir: /app
+    environment:
+      <<: *db_sync_env
+    command: sh -lc "alembic -c alembic.ini upgrade head"
+    depends_on:
+      user-db: { condition: service_healthy }
+    networks: [app-net]
+
+  transport-migrations:
+    build:
+      context: ./transport-service
+    working_dir: /app
+    environment:
+      <<: *db_sync_env
+    command: sh -lc "alembic -c alembic.ini upgrade head"
+    depends_on:
+      user-db: { condition: service_healthy }
+    networks: [app-net]
+
+  # ---------------------- Runtime services (ASYNC driver) ----------------------
+  chat-service:
+    <<: *python-service
+    build:
+      context: ./chat-service
+    env_file:
+      - ./chat-service/.env
+    environment:
+      <<: *db_async_env
+      REDIS_URL: redis://redis:6379/0
+    # IMPORTANT: Preserve the /chat prefix end-to-end
+    command: >
+      sh -lc "uvicorn main:app --host 0.0.0.0 --port 8000 --root-path /chat"
+    depends_on:
+      chat-migrations: { condition: service_completed_successfully }
+      redis:           { condition: service_healthy }
+    healthcheck: *default-healthcheck
 
   travel-planner-service:
+    <<: *python-service
     build:
-      context: .
-      dockerfile: travel-planner-service/Dockerfile
-    ports:
-      - "8004:8004"
-    volumes:
-      - ./travel-planner-service:/app
-      - ./shared:/app/shared
+      context: ./travel-planner-service
     env_file:
-      - ./.env
+      - ./travel-planner-service/.env
     environment:
-      - FLIGHT_SERVICE_URL=http://flight-service:8005
-      - ACCOMMODATION_SERVICE_URL=http://accommodation-service:8006
-      - SIGHTSEEING_SERVICE_URL=http://sightseeing-service:8007
-      - DINING_SERVICE_URL=http://dining-service:8008
-      - TRANSPORT_SERVICE_URL=http://transport-service:8009
-      # - USER_SERVICE_URL=http://user-service:8002 # Uncomment if travel planner saves directly to user-service
+      <<: *db_async_env
+      REDIS_URL: redis://redis:6379/0
     depends_on:
-      - flight-service
-      - accommodation-service
-      - sightseeing-service
-      - dining-service
-      - transport-service
-      - user-service # If saving itineraries
-
-  flight-service:
-    build:
-      context: .
-      dockerfile: flight-service/Dockerfile
-    ports:
-      - "8005:8005"
-    volumes:
-      - ./flight-service:/app
-      - ./shared:/app/shared
-    env_file:
-      - ./.env
-    environment:
-      - AMADEUS_API_KEY=${AMADEUS_API_KEY}
-      - AMADEUS_API_SECRET=${AMADEUS_API_SECRET}
-
-  accommodation-service:
-    build:
-      context: .
-      dockerfile: accommodation-service/Dockerfile
-    ports:
-      - "8006:8006"
-    volumes:
-      - ./accommodation-service:/app
-      - ./shared:/app/shared
-    env_file:
-      - ./.env
-    environment:
-      - TRIPADVISOR_API_KEY=${TRIPADVISOR_API_KEY}
-      - AMADEUS_API_KEY=${AMADEUS_API_KEY} # May use Amadeus for hotel search too
-
-  sightseeing-service:
-    build:
-      context: .
-      dockerfile: sightseeing-service/Dockerfile
-    ports:
-      - "8007:8007"
-    volumes:
-      - ./sightseeing-service:/app
-      - ./shared:/app/shared
-    env_file:
-      - ./.env
-    environment:
-      - TRIPADVISOR_API_KEY=${TRIPADVISOR_API_KEY}
-      - GOOGLE_PLACES_API_KEY=${GOOGLE_PLACES_API_KEY}
-
-  dining-service:
-    build:
-      context: .
-      dockerfile: dining-service/Dockerfile
-    ports:
-      - "8008:8008"
-    volumes:
-      - ./dining-service:/app
-      - ./shared:/app/shared
-    env_file:
-      - ./.env
-    environment:
-      - TRIPADVISOR_API_KEY=${TRIPADVISOR_API_KEY}
-      - GOOGLE_PLACES_API_KEY=${GOOGLE_PLACES_API_KEY}
+      planner-migrations: { condition: service_completed_successfully }
+      redis:             { condition: service_healthy }
+      transport-service: { condition: service_healthy }
+    healthcheck: *default-healthcheck
 
   transport-service:
+    <<: *python-service
     build:
-      context: .
-      dockerfile: transport-service/Dockerfile
-    ports:
-      - "8009:8009"
-    volumes:
-      - ./transport-service:/app
-      - ./shared:/app/shared
+      context: ./transport-service
     env_file:
-      - ./.env
+      - ./transport-service/.env
     environment:
-      - UBER_CLIENT_ID=${UBER_CLIENT_ID}
-      - UBER_CLIENT_SECRET=${UBER_CLIENT_SECRET}
-      - GOOGLE_PLACES_API_KEY=${GOOGLE_PLACES_API_KEY}
+      <<: *db_async_env
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      transport-migrations: { condition: service_completed_successfully }
+      redis:                { condition: service_healthy }
+    healthcheck: *default-healthcheck
+
+  sightseeing-service:
+    <<: *python-service
+    build:
+      context: ./sightseeing-service
+    env_file:
+      - ./sightseeing-service/.env
+    healthcheck: *default-healthcheck
+
+  dining-service:
+    <<: *python-service
+    build:
+      context: ./dining-service
+      dockerfile: Dockerfile
+    container_name: dining-service
+    env_file:
+      - ./dining-service/.env
+    environment:
+      <<: *db_async_env
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck: *default-healthcheck
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Network & Volumes
+# ──────────────────────────────────────────────────────────────────────────────
+networks:
+  app-net:
+
+volumes:
+  dbdata:

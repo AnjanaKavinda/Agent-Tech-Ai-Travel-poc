@@ -46,6 +46,9 @@ memory = Memory.from_config(config)
 # Initialize the FastAPI app
 app = FastAPI()
 
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 # Endpoint to add a user-assistant interaction to memory
 @app.post("/add_to_memory")
