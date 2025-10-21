@@ -1,8 +1,12 @@
 # chat-service/models.py
 from __future__ import annotations
+
+from typing import List, Dict, Any
+
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy import TIMESTAMP, text, Text, JSON
 import uuid
+from pydantic import BaseModel
 
 SCHEMA = "chat"
 
@@ -31,3 +35,22 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     meta: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[str] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+
+class ChatRequest(BaseModel):
+    thread_id: str
+    user_id: str
+    message: str
+
+class ChatResponse(BaseModel):
+    # Canonical fields expected by API consumers
+    response: str
+    prompt_suggestion: str
+    travel_data_objects: List[Dict[str, Any]]
+    meta: Dict[str, Any] = {}
+
+    # Back-compat (your earlier shape)
+    user_id: str | None = None
+    thread_id: str | None = None
+    text: str | None = None
+    plan: Dict[str, Any] | None = None
+    suggestions: List[str] | None = None

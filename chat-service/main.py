@@ -236,11 +236,21 @@ async def message(
     except Exception as e:
         print("chat db error (assistant msg):", e)
 
+    _meta = agent_result.get("meta", {}) or {}
+    _objs = _meta.get("travel_data_objects") or []
+    _suggestions = agent_result.get("suggestions", []) or []
+
     return ChatResponse(
+        # canonical fields
+        response=text,
+        prompt_suggestion=(_suggestions[0] if _suggestions else ""),
+        travel_data_objects=_objs,
+        meta=_meta,
+
+        # keep these for back-compat
         user_id=user_id,
         thread_id=thread_id,
         text=text,
         plan=agent_result.get("plan"),
-        suggestions=agent_result.get("suggestions", []),
-        meta=agent_result.get("meta", {}),
+        suggestions=_suggestions,
     )

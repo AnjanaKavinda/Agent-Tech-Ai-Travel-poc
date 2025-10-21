@@ -1,73 +1,58 @@
 # chat-service/db/session.py
 from __future__ import annotations
 
-import os
+import asyncio
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import AsyncIterator
 
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy import text
 
-ASYNC_URL = os.getenv(
-    "SQLALCHEMY_DATABASE_URL",
-    "postgresql+asyncpg://app:app@user-db:5432/travel",
-)
+import os
 
-_engine: AsyncEngine = create_async_engine(
-    ASYNC_URL,
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@user-db:5432/postgres")
+
+engine: AsyncEngine = create_async_engine(
+    DATABASE_URL,
     pool_pre_ping=True,
-    pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-    max_overflow=int(os.getenv("DB_POOL_OVERFLOW", "5")),
-    echo=False,
+    future=True,
 )
 
 SessionLocal = async_sessionmaker(
-    bind=_engine, class_=AsyncSession, expire_on_commit=False
+    engine, class_=AsyncSession, expire_on_commit=False, autoflush=False, autocommit=False
 )
 
 @asynccontextmanager
-async def get_session() -> AsyncGenerator[AsyncSession, None]:
-    async with SessionLocal() as session:
-        yield session
+async def get_session() -> AsyncIterator[AsyncSession]:
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        await s.close()
 
 async def ensure_schema() -> None:
     """
-    Minimal schema bootstrap so you can run without Alembic.
+    Create minimal tables if they don't exist. (Idempotent)
     """
-    ddl_conv = """
+    create_sql = """
     CREATE TABLE IF NOT EXISTS conversations (
         thread_id TEXT PRIMARY KEY,
-        user_id   TEXT NOT NULL,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        user_id   TEXT NOT NULL
     );
-    """
-    ddl_msg = """
+
     CREATE TABLE IF NOT EXISTS messages (
-        id BIGSERIAL PRIMARY KEY,
-        thread_id TEXT NOT NULL REFERENCES conversations(thread_id) ON DELETE CASCADE,
-        role TEXT NOT NULL,
-        text TEXT NOT NULL,
-        meta JSONB DEFAULT '{}'::jsonb,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        id SERIAL PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+        content TEXT NOT NULL,
+        meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        FOREIGN KEY (thread_id) REFERENCES conversations(thread_id) ON DELETE CASCADE
     );
     """
-    async with _engine.begin() as conn:
-        await conn.execute(text(ddl_conv))
-        await conn.execute(text(ddl_msg))
+    async with engine.begin() as conn:
+        await conn.execute(text(create_sql))
 
-async def ping_db() -> bool:
-    try:
-        async with _engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-        return True
-    except Exception:
-        return False
-
-# exports expected by other modules
-engine = _engine
-__all__ = ["engine", "SessionLocal", "get_session", "ensure_schema", "ping_db"]
+async def ping_db() -> None:
+    async with engine.begin() as conn:
+        await conn.execute(text("SELECT 1"))

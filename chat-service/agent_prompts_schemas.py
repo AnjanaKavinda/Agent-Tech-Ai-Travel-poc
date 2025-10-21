@@ -64,11 +64,17 @@ class ChatInput(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    user_id: str
-    thread_id: str
     response: str
-    prompt_suggestion: Any # List[str]
-    travel_data_objects: Dict[str, Any]
+    prompt_suggestion: str
+    travel_data_objects: List[Dict[str, Any]]
+    meta: Dict[str, Any] = {}
+
+    # Back-compat (your earlier shape)
+    user_id: str | None = None
+    thread_id: str | None = None
+    text: str | None = None
+    plan: Dict[str, Any] | None = None
+    suggestions: List[str] | None = None
 
 
 
