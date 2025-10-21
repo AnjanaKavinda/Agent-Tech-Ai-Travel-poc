@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 from dotenv import load_dotenv
 load_dotenv()
@@ -10,6 +12,13 @@ from google.genai import types
 from google import genai
 client_qry = genai.Client(api_key=qry_key)
 
+from typing import Any, Dict
+
+from db.session import ensure_schema, get_session
+
+async def connect_database() -> None:
+    # Ensure tables exist (no-op after first time)
+    await ensure_schema()
 
 MEMO_BASE_URL = "http://0.0.0.0:8009"
 async def add_to_memory_fun(model_response: str, user_response: str, user_id, thread_id: str):
@@ -416,3 +425,5 @@ async def call_get_updated_state(user_id, user_config):
     travel_data_objects['ideal_route_object'] = response.get('ideal_route_object',  {})
     
     return user_config, travel_data_objects
+
+

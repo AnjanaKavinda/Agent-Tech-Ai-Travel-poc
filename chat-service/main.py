@@ -1,55 +1,40 @@
 from __future__ import annotations
 
-import os
-import uuid
-import asyncio
+import os, uuid, asyncio, json
 from typing import Any, Dict, Optional
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
 
-# ── Patch zone (1): neutralize stray sync google.genai.Client finalizer ───────
+# Optional google client hardening (safe if libs missing)
 try:
     import google.genai.client as _ggc  # type: ignore
-    def _safe_client_del(self):  # type: ignore
+    def _safe_client_del(self):
         try:
             close = getattr(self, "close", None)
             if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                try: close()
+                except Exception: pass
+        except Exception: pass
     if hasattr(_ggc, "Client") and hasattr(_ggc.Client, "__del__"):
         _ggc.Client.__del__ = _safe_client_del  # type: ignore
 except Exception:
     pass
 
-# ── Patch zone (2): guard BaseApiClient.aclose against missing httpx client ──
 try:
     from google.genai._api_client import BaseApiClient  # type: ignore
-    async def _safe_aclose(self):  # type: ignore
+    async def _safe_aclose(self):
         cli = getattr(self, "_async_httpx_client", None)
         if cli is not None:
-            try:
-                await cli.aclose()
-            except Exception:
-                pass
+            try: await cli.aclose()
+            except Exception: pass
     if hasattr(BaseApiClient, "aclose"):
         BaseApiClient.aclose = _safe_aclose  # type: ignore
 except Exception:
     pass
 
-# ── Google GenAI (Async) — optional ------------------------------------------
-try:
-    from google.genai import AsyncClient as GenAIAsyncClient  # type: ignore
-except Exception:
-    GenAIAsyncClient = None  # type: ignore
-GENAI_API_KEY = os.getenv("GOOGLE_GENAI_API_KEY", "")
-
-# ── Schemas (fallbacks) -------------------------------------------------------
+# Schemas (fallbacks if your module not present)
 try:
     from agent_prompts_schemas import ChatInput, ChatResponse
 except Exception:
@@ -64,7 +49,7 @@ except Exception:
         suggestions: list[str] = []
         meta: Dict[str, Any] = {}
 
-# ── Orchestrator (fallback) ---------------------------------------------------
+# Orchestrator (fallback)
 try:
     from multi_agents import invoke_agent
 except Exception:
@@ -72,7 +57,7 @@ except Exception:
         plan = await planner_call({"user_id": user_id, "destination": state.get("last_city") or "Destination"})
         return {"text": "Okay.", "plan": plan}
 
-# ── Utility funcs (fallbacks) -------------------------------------------------
+# Utilities (fallback)
 try:
     from utility_funcs import (
         call_get_updated_state,
@@ -86,21 +71,14 @@ except Exception:
     def save_conversation_thread_to_db(**kw): pass
     def fetch_conversation_thread_from_db(user_id, thread_id): return None
 
-# ── Shared robust ServiceClient ----------------------------------------------
 import httpx
+
 class ServiceClient:
     def __init__(self, base_url: str, default_headers: Optional[Dict[str, str]] = None):
         self.base_url = base_url.rstrip("/")
         self.default_headers = default_headers or {}
-    async def post_json(
-        self,
-        path: str,
-        json: Dict[str, Any],
-        extra_headers: Optional[Dict[str, str]] = None,
-        timeout: Optional[httpx.Timeout] = None,
-        retries: int = 2,
-        backoff: float = 0.4,
-    ) -> Any:
+    async def post_json(self, path: str, json: Dict[str, Any], extra_headers: Optional[Dict[str, str]]=None,
+                        timeout: Optional[httpx.Timeout]=None, retries: int=2, backoff: float=0.4):
         url = f"{self.base_url}{path}"
         headers = {**self.default_headers, **(extra_headers or {})}
         timeout = timeout or httpx.Timeout(8.0, connect=2.0)
@@ -116,38 +94,30 @@ class ServiceClient:
                     await asyncio.sleep(backoff * (2 ** attempt))
         raise HTTPException(502, f"downstream_error:{type(last_err).__name__}:{last_err}")
 
-# ── DB persistence for chat ---------------------------------------------------
-try:
-    from db import get_session
-    from repo import upsert_conversation, insert_message
-except Exception:
-    from db import get_session  # type: ignore
-    from repo import upsert_conversation, insert_message  # type: ignore
+# DB
+from db import get_session
+from repo import upsert_conversation, insert_message
 
-# Wrap possible async-generator get_session into a true async context manager
 @asynccontextmanager
 async def _open_session():
+    # guard against async-generator style impls
     cm = get_session()
-    # real async context manager?
     if hasattr(cm, "__aenter__"):
         async with cm as s:
             yield s
         return
-    # async generator fallback
     s = None
     try:
-        s = await cm.__anext__()  # type: ignore[attr-defined]
+        s = await cm.__anext__()  # type: ignore
         yield s
     finally:
         try:
-            await cm.aclose()  # type: ignore[attr-defined]
+            await cm.aclose()  # type: ignore
         except Exception:
             pass
 
-# ── App config & lifespan -----------------------------------------------------
-SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal-token")
+SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
 PLANNER_URL = os.getenv("PLANNER_URL", "http://travel-planner-service:8000")
-
 planner_client = ServiceClient(PLANNER_URL, default_headers={"X-Service-Auth": SERVICE_TOKEN})
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
@@ -183,30 +153,11 @@ def _merge_structured_fields(target: Dict[str, Any], override: Dict[str, Any]) -
             out[k] = v
     return out
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    if GenAIAsyncClient and GENAI_API_KEY:
-        app.state.genai = GenAIAsyncClient(api_key=GENAI_API_KEY)
-    else:
-        app.state.genai = None
-    try:
-        yield
-    finally:
-        genai = getattr(app.state, "genai", None)
-        if genai is not None and hasattr(genai, "close"):
-            try:
-                await genai.close()
-            except Exception:
-                pass
-
 app = FastAPI(title="chat-service", version="3.0.0", docs_url="/docs")
 
-# ── Healthcheck ---------------------------------------------------------------
 @app.get("/health")
-async def health() -> Dict[str, str]:
-    return {"status": "ok"}
+async def health(): return {"status": "ok"}
 
-# ── Public chat endpoint ------------------------------------------------------
 @app.post("/message", response_model=ChatResponse)
 async def message(
     payload: ChatInput,
@@ -218,7 +169,7 @@ async def message(
     _gc_sessions(); _touch(user_id); _ensure_user_session(user_id)
 
     try:
-        connect_database()
+        await connect_database()  # now async
     except Exception:
         pass
 
@@ -238,9 +189,9 @@ async def message(
     session_states[user_id]["current_thread_id"] = thread_id
     session_states[user_id]["conversation_thread_history"].append({"role":"user","message":payload.message})
 
-    # Persist "user" message
+    # persist user msg
     try:
-        async with _open_session() as s:
+        async with get_session() as s:
             await upsert_conversation(s, thread_id, user_id)
             await insert_message(s, thread_id, "user", payload.message, {})
             await s.commit()
@@ -277,9 +228,8 @@ async def message(
     text = agent_result.get("text") or agent_result.get("reply") or "Okay."
     session_states[user_id]["conversation_thread_history"].append({"role":"assistant","message":text})
 
-    # Persist "assistant" message
     try:
-        async with _open_session() as s:
+        async with get_session() as s:
             await upsert_conversation(s, thread_id, user_id)
             await insert_message(s, thread_id, "assistant", text, {"plan": bool(agent_result.get("plan"))})
             await s.commit()

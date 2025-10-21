@@ -1,6 +1,4 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# Reusable snippets
-# ──────────────────────────────────────────────────────────────────────────────
+# docker-compose.yml
 x-healthcheck: &default-healthcheck
   test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
   interval: 5s
@@ -12,7 +10,6 @@ x-python-service: &python-service
   restart: unless-stopped
   networks: [app-net]
 
-# Common DB URLs
 x-db-async-env: &db_async_env
   SQLALCHEMY_DATABASE_URL: postgresql+asyncpg://app:app@user-db:5432/travel
   DATABASE_URL:            postgresql+asyncpg://app:app@user-db:5432/travel
@@ -21,11 +18,7 @@ x-db-sync-env: &db_sync_env
   SQLALCHEMY_DATABASE_URL: postgresql+psycopg2://app:app@user-db:5432/travel
   DATABASE_URL:            postgresql+psycopg2://app:app@user-db:5432/travel
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Services
-# ──────────────────────────────────────────────────────────────────────────────
 services:
-  # ---------------------- Public Edge (NGINX) ----------------------
   api-gateway:
     <<: *python-service
     build:
@@ -38,7 +31,6 @@ services:
       sightseeing-service:     { condition: service_started }
       transport-service:       { condition: service_healthy }
 
-  # ---------------------- DB & Cache ----------------------
   user-db:
     image: postgres:15-alpine
     environment:
@@ -68,67 +60,58 @@ services:
       retries: 20
       start_period: 5s
 
-  # ---------------------- Migrations (SYNC driver) ----------------------
   chat-migrations:
-    build:
-      context: ./chat-service
+    build: { context: ./chat-service }
     working_dir: /app
-    environment:
-      <<: *db_sync_env
-    command: sh -lc "alembic -c alembic.ini upgrade head"
-    depends_on:
-      user-db: { condition: service_healthy }
+    environment: { <<: *db_sync_env }
+    command: sh -lc "echo 'chat startup uses bootstrap DDL — no alembic needed.'"
+    depends_on: { user-db: { condition: service_healthy } }
     networks: [app-net]
 
   planner-migrations:
-    build:
-      context: ./travel-planner-service
+    build: { context: ./travel-planner-service }
     working_dir: /app
-    environment:
-      <<: *db_sync_env
-    command: sh -lc "alembic -c alembic.ini upgrade head"
-    depends_on:
-      user-db: { condition: service_healthy }
+    environment: { <<: *db_sync_env }
+    command: sh -lc "echo 'planner startup uses bootstrap DDL — no alembic needed.'"
+    depends_on: { user-db: { condition: service_healthy } }
     networks: [app-net]
 
   transport-migrations:
-    build:
-      context: ./transport-service
+    build: { context: ./transport-service }
     working_dir: /app
-    environment:
-      <<: *db_sync_env
-    command: sh -lc "alembic -c alembic.ini upgrade head"
-    depends_on:
-      user-db: { condition: service_healthy }
+    environment: { <<: *db_sync_env }
+    command: sh -lc "echo 'transport uses DB only for optional route logging; bootstrap handled by repo if needed.'"
+    depends_on: { user-db: { condition: service_healthy } }
     networks: [app-net]
 
-  # ---------------------- Runtime services (ASYNC driver) ----------------------
   chat-service:
     <<: *python-service
-    build:
-      context: ./chat-service
-    env_file:
-      - ./chat-service/.env
+    build: { context: ./chat-service }
+    env_file: [ ./chat-service/.env ]
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
-    # IMPORTANT: Preserve the /chat prefix end-to-end
+      SERVICE_TOKEN: internal-token
+      PLANNER_URL: http://travel-planner-service:8000
     command: >
       sh -lc "uvicorn main:app --host 0.0.0.0 --port 8000 --root-path /chat"
     depends_on:
       chat-migrations: { condition: service_completed_successfully }
       redis:           { condition: service_healthy }
+      travel-planner-service: { condition: service_healthy }
     healthcheck: *default-healthcheck
 
   travel-planner-service:
     <<: *python-service
-    build:
-      context: ./travel-planner-service
-    env_file:
-      - ./travel-planner-service/.env
+    build: { context: ./travel-planner-service }
+    env_file: [ ./travel-planner-service/.env ]
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
+      SERVICE_TOKEN: internal
+      SIGHTSEEING_URL: http://sightseeing-service:8000
+      DINING_URL:      http://dining-service:8000
+      TRANSPORT_URL:   http://transport-service:8000
     depends_on:
       planner-migrations: { condition: service_completed_successfully }
       redis:             { condition: service_healthy }
@@ -137,10 +120,8 @@ services:
 
   transport-service:
     <<: *python-service
-    build:
-      context: ./transport-service
-    env_file:
-      - ./transport-service/.env
+    build: { context: ./transport-service }
+    env_file: [ ./transport-service/.env ]
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
@@ -151,10 +132,8 @@ services:
 
   sightseeing-service:
     <<: *python-service
-    build:
-      context: ./sightseeing-service
-    env_file:
-      - ./sightseeing-service/.env
+    build: { context: ./sightseeing-service }
+    env_file: [ ./sightseeing-service/.env ]
     healthcheck: *default-healthcheck
 
   dining-service:
@@ -163,8 +142,7 @@ services:
       context: ./dining-service
       dockerfile: Dockerfile
     container_name: dining-service
-    env_file:
-      - ./dining-service/.env
+    env_file: [ ./dining-service/.env ]
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
@@ -172,11 +150,5 @@ services:
       redis: { condition: service_healthy }
     healthcheck: *default-healthcheck
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Network & Volumes
-# ──────────────────────────────────────────────────────────────────────────────
-networks:
-  app-net:
-
-volumes:
-  dbdata:
+networks: { app-net: {} }
+volumes: { dbdata: {} }

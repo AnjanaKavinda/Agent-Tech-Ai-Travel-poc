@@ -1,49 +1,26 @@
-# At top:
-import os, sys
 from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
+import os
 
-SERVICE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if SERVICE_ROOT not in sys.path:
-    sys.path.insert(0, SERVICE_ROOT)
-
-# Logging
 config = context.config
-if config.config_file_name:
+if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Import metadata
-from db.base import Base  # NO: from db import Base
-target_metadata = Base.metadata
-
-# Import models so metadata is populated
-import importlib
-for mod in ("db.models", "models"):
-    try:
-        importlib.import_module(mod)
-    except Exception:
-        pass
+target_metadata = None
 
 def run_migrations_offline():
-    url = config.get_main_option("sqlalchemy.url")
-    context.configure(
-        url=url,
-        target_metadata=target_metadata,
-        literal_binds=True,
-        compare_type=True,
-    )
+    url = os.environ["DATABASE_URL"].replace("+asyncpg", "+psycopg2")
+    context.configure(url=url, target_metadata=target_metadata, literal_binds=True)
     with context.begin_transaction():
         context.run_migrations()
 
 def run_migrations_online():
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section),  # type: ignore
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
+    cfg = config.get_section(config.config_ini_section)
+    cfg["sqlalchemy.url"] = os.environ["DATABASE_URL"].replace("+asyncpg", "+psycopg2")
+    connectable = engine_from_config(cfg, prefix="sqlalchemy.", poolclass=pool.NullPool)
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
             context.run_migrations()
 

@@ -1,38 +1,33 @@
 from alembic import op
-import sqlalchemy as sa
 
 revision = "0001_init"
 down_revision = None
-branch_labels = None
-depends_on = None
-SCHEMA = "transport"
 
 def upgrade():
-    op.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
-    op.create_table(
-        "day_routes",
-        sa.Column("id", sa.Text, primary_key=True),
-        sa.Column("user_id", sa.Text, nullable=False),
-        sa.Column("city", sa.Text, nullable=True),
-        sa.Column("day", sa.Integer, nullable=False),
-        sa.Column("mode", sa.Text, nullable=False),
-        sa.Column("totals", sa.JSON, server_default=sa.text("'{}'::jsonb")),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.text("now()")),
-        schema=SCHEMA,
-    )
-    op.create_table(
-        "legs",
-        sa.Column("id", sa.Text, primary_key=True),
-        sa.Column("route_id", sa.Text, nullable=False),
-        sa.Column("frm", sa.Text, nullable=False),
-        sa.Column("to", sa.Text, nullable=False),
-        sa.Column("mode", sa.Text, nullable=False),
-        sa.Column("distance_m", sa.Integer, nullable=False),
-        sa.Column("duration_sec", sa.Integer, nullable=False),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.text("now()")),
-        schema=SCHEMA,
-    )
+    op.execute("""
+    CREATE TABLE IF NOT EXISTS day_routes (
+      id BIGSERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      city TEXT,
+      day INT NOT NULL,
+      mode TEXT NOT NULL,
+      totals JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    """)
+    op.execute("""
+    CREATE TABLE IF NOT EXISTS route_legs (
+      id BIGSERIAL PRIMARY KEY,
+      route_id BIGINT NOT NULL REFERENCES day_routes(id) ON DELETE CASCADE,
+      frm TEXT NOT NULL,
+      to TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      distance_m INT NOT NULL,
+      duration_sec INT NOT NULL
+    );
+    """)
+    op.execute("CREATE INDEX IF NOT EXISTS idx_route_legs_route ON route_legs(route_id);")
 
 def downgrade():
-    op.drop_table("legs", schema=SCHEMA)
-    op.drop_table("day_routes", schema=SCHEMA)
+    op.execute("DROP TABLE IF EXISTS route_legs;")
+    op.execute("DROP TABLE IF EXISTS day_routes;")

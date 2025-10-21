@@ -1,25 +1,18 @@
-# transport-service/repo.py
 from __future__ import annotations
+from typing import Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
-from models import DayRoute, Leg
 
-async def insert_day_route(session: AsyncSession, user_id: str, city: str | None, day: int, mode: str, totals: dict) -> str:
-    r = DayRoute(user_id=user_id, city=city, day=day, mode=mode, totals=totals or {})
-    session.add(r)
-    await session.flush()
-    return r.id
+async def insert_day_route(s: AsyncSession, user_id: str, city: str | None, day: int, mode: str, totals: Dict[str, Any]) -> int:
+    res = await s.execute("""
+      INSERT INTO day_routes(user_id, city, day, mode, totals)
+      VALUES (:u, :c, :d, :m, :t::jsonb) RETURNING id
+    """, {"u": user_id, "c": city, "d": day, "m": mode, "t": totals})
+    return res.scalar_one()
 
-async def bulk_insert_legs(session: AsyncSession, route_id: str, legs: list[dict]) -> None:
-    objs = [
-        Leg(
-            route_id=route_id,
-            frm=l["from"],
-            to=l["to"],
-            mode=l["mode"],
-            distance_m=int(l["distance_m"]),
-            duration_sec=int(l["duration_sec"]),
-        )
-        for l in legs
-    ]
-    session.add_all(objs)
-    await session.flush()
+async def bulk_insert_legs(s: AsyncSession, route_id: int, legs: List[Dict[str, Any]]) -> None:
+    if not legs: return
+    await s.execute("""
+      INSERT INTO route_legs(route_id, frm, to, mode, distance_m, duration_sec)
+      SELECT :rid, x.frm, x.to, x.mode, x.distance_m, x.duration_sec
+      FROM jsonb_to_recordset(:payload::jsonb) AS x(frm text, to text, mode text, distance_m int, duration_sec int)
+    """, {"rid": route_id, "payload": legs})
