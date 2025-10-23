@@ -33,3 +33,4 @@ class ItineraryItem(Base):
     payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
     itinerary: Mapped[Itinerary] = relationship(back_populates="items")
+

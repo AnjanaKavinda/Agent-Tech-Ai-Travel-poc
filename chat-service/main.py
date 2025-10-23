@@ -117,7 +117,8 @@ async def _open_session():
             pass
 
 SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
-PLANNER_URL = os.getenv("PLANNER_URL", "http://travel-planner-service:8000")
+#PLANNER_URL = os.getenv("PLANNER_URL", "http://travel-planner-service:8000")
+PLANNER_URL = os.getenv("PLANNER_URL", "http://localhost:8005")
 planner_client = ServiceClient(PLANNER_URL, default_headers={"X-Service-Auth": SERVICE_TOKEN})
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
@@ -190,13 +191,13 @@ async def message(
     session_states[user_id]["conversation_thread_history"].append({"role":"user","message":payload.message})
 
     # persist user msg
-    try:
-        async with get_session() as s:
-            await upsert_conversation(s, thread_id, user_id)
-            await insert_message(s, thread_id, "user", payload.message, {})
-            await s.commit()
-    except Exception as e:
-        print("chat db error (user msg):", e)
+    # try:
+    #     async with get_session() as s:
+    #         await upsert_conversation(s, thread_id, user_id)
+    #         await insert_message(s, thread_id, "user", payload.message, {})
+    #         await s.commit()
+    # except Exception as e:
+    #     print("chat db error (user msg):", e)
 
     async def _planner_call(planner_payload: Dict[str, Any]) -> Dict[str, Any]:
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
@@ -254,3 +255,7 @@ async def message(
         plan=agent_result.get("plan"),
         suggestions=_suggestions,
     )
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8006)

@@ -1,4 +1,3 @@
-# travel-planner-service/main.py
 from __future__ import annotations
 import os, asyncio, json
 from typing import Dict, Any, Optional, List, Callable
@@ -6,45 +5,33 @@ from typing import Dict, Any, Optional, List, Callable
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
-from redis import asyncio as redis_async  # Python 3.11 safe
+from redis import asyncio as redis_async
 from db.session import get_session, ping_db, ensure_schema
 
+from llm.gemini_client import GeminiClient  # <— NEW import
+
+# ------------------------------------------------------------------------------
+# Feature flags / env
+# ------------------------------------------------------------------------------
 USE_LLM = os.getenv("PLANNER_USE_LLM", "0").lower() in {"1", "true", "yes", "on"}
-try:
-    from google.genai import AsyncClient as GenAIAsyncClient  # type: ignore
-except Exception:
-    GenAIAsyncClient = None  # type: ignore
-GENAI_API_KEY = os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_GEMINI_API_KEY", "")
 
-try:
-    import utilities as planner_utils
-except Exception:
-    planner_utils = None
-
-try:
-    import utilit_system_instructions_schemas as sys_prompts
-except Exception:
-    sys_prompts = None
-
-def _get_system_prompt() -> str:
-    if sys_prompts and hasattr(sys_prompts, "PLANNER_SYSTEM_PROMPT"):
-        return sys_prompts.PLANNER_SYSTEM_PROMPT
-    return ("You are an expert travel planner. Return only JSON "
-            "{'itinerary':[{'day':1,'start_time':'09:00','end_time':'11:00','title':'...','location':'<city>','tags':['sightseeing'|'dining']}]}")
-
-def _coerce_json(txt: str) -> Dict[str, Any]:
-    import re, json as _j
-    s = re.sub(r"^```json|```$", "", txt.strip(), flags=re.MULTILINE).strip()
-    return _j.loads(s)
-
+# ------------------------------------------------------------------------------
+# Downstream client with retries
+# ------------------------------------------------------------------------------
 class ServiceClient:
     def __init__(self, base_url: str, default_headers: Optional[Dict[str, str]] = None):
         self.base_url = base_url.rstrip("/")
         self.default_headers = default_headers or {}
-    async def post_json(self, path: str, json: Dict[str, Any],
-                        extra_headers: Optional[Dict[str, str]] = None,
-                        timeout: Optional[httpx.Timeout] = None,
-                        retries: int = 2, backoff: float = 0.4) -> Any:
+
+    async def post_json(
+        self,
+        path: str,
+        json: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[httpx.Timeout] = None,
+        retries: int = 2,
+        backoff: float = 0.4,
+    ) -> Any:
         url = f"{self.base_url}{path}"
         headers = {**self.default_headers, **(extra_headers or {})}
         timeout = timeout or httpx.Timeout(8.0, connect=2.0)
@@ -57,27 +44,34 @@ class ServiceClient:
                     return r.json()
                 except Exception as e:
                     last_err = e
-                    await asyncio.sleep(backoff * (2**attempt))
+                    await asyncio.sleep(backoff * (2 ** attempt))
         raise HTTPException(502, f"downstream_error:{type(last_err).__name__}:{last_err}")
 
+# ------------------------------------------------------------------------------
+# Repo / app
+# ------------------------------------------------------------------------------
 from repo import insert_itinerary, bulk_insert_items
 
-app = FastAPI(title="travel-planner-service", version="1.0.1")
+app = FastAPI(title="travel-planner-service", version="1.0.2")
 
 SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
 HEADERS = {"X-Service-Auth": SERVICE_TOKEN}
 
-SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://sightseeing-service:8000")
-DINING_URL      = os.getenv("DINING_URL", "http://dining-service:8000")
-TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://transport-service:8000")
+# SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://sightseeing-service:8000")
+# DINING_URL      = os.getenv("DINING_URL", "http://dining-service:8000")
+# TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://transport-service:8000")
 
-sight_cli = ServiceClient(SIGHTSEEING_URL, HEADERS)
-dining_cli = ServiceClient(DINING_URL, HEADERS)
+SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://localhost:8004")
+DINING_URL      = os.getenv("DINING_URL", "http://localhost:8003")
+TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://localhost:8005")
+
+sight_cli     = ServiceClient(SIGHTSEEING_URL, HEADERS)
+dining_cli    = ServiceClient(DINING_URL, HEADERS)
 transport_cli = ServiceClient(TRANSPORT_URL, HEADERS)
 
-RESULT_LIMIT = int(os.getenv("RESULT_LIMIT","12"))
-MAX_PARALLEL_CALLS = int(os.getenv("MAX_PARALLEL_CALLS","4"))
-PER_CALL_TIMEOUT_SECS = float(os.getenv("PER_CALL_TIMEOUT_SECS","10.0"))
+RESULT_LIMIT          = int(os.getenv("RESULT_LIMIT", "12"))
+MAX_PARALLEL_CALLS    = int(os.getenv("MAX_PARALLEL_CALLS", "4"))
+PER_CALL_TIMEOUT_SECS = float(os.getenv("PER_CALL_TIMEOUT_SECS", "10.0"))
 
 REDIS_URL = os.getenv("REDIS_URL", "")
 _redis: Optional[redis_async.Redis] = None
@@ -108,6 +102,9 @@ async def shutdown():
         finally:
             _redis = None
 
+# ------------------------------------------------------------------------------
+# Schemas
+# ------------------------------------------------------------------------------
 class PlannerRequest(BaseModel):
     user_id: str
     origin: Optional[str] = None
@@ -132,13 +129,19 @@ class PlannerResponse(BaseModel):
     itinerary: List[ItineraryItem] = Field(default_factory=list)
     errors: Dict[str, str] = Field(default_factory=dict)
 
+# ------------------------------------------------------------------------------
+# Health + startup
+# ------------------------------------------------------------------------------
 @app.get("/health")
 async def health():
     return {"status": "ok"}
 
 @app.get("/ready")
 async def ready():
-    ok = await ping_db()
+    try:
+        ok = await ping_db()
+    except Exception:
+        ok = False
     if not ok:
         raise HTTPException(503, "db_unavailable")
     return {"status": "ready"}
@@ -150,22 +153,54 @@ async def _startup():
     except Exception as e:
         print("planner ensure_schema error:", e)
 
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+def _get_system_prompt() -> str:
+    return ("You are an expert travel planner. Return only JSON "
+            "{'itinerary':[{'day':1,'start_time':'09:00','end_time':'11:00','title':'...',"
+            "'location':'<city>','tags':['sightseeing'|'dining']}]}")
+
 def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
-    raw_list = raw.get("results", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    if isinstance(raw, dict):
+        raw_list = raw.get("items")
+        if raw_list is None:
+            raw_list = raw.get("results")
+        if raw_list is None:
+            raw_list = []
+    elif isinstance(raw, list):
+        raw_list = raw
+    else:
+        raw_list = []
+
     for r in raw_list:
+        if not isinstance(r, dict):
+            continue
         title = r.get("title") or r.get("name") or "Sight"
-        loc = (r.get("geometry") or {}).get("location") if isinstance(r, dict) else None
-        lat = (loc or {}).get("lat"); lng = (loc or {}).get("lng")
-        tags  = [t.lower() for t in (r.get("tags") or [])]
-        if "sightseeing" not in tags: tags.append("sightseeing")
+        lat = r.get("lat")
+        lng = r.get("lng")
+        if lat is None or lng is None:
+            loc = (r.get("geometry") or {}).get("location") if isinstance(r, dict) else None
+            if isinstance(loc, dict):
+                lat = loc.get("lat", lat)
+                lng = loc.get("lng", lng)
+
+        score = float(r.get("score") or r.get("rating") or 0.0)
+        src_tags = r.get("tags") or r.get("types") or []
+        tags = [str(t).lower() for t in src_tags if t is not None]
+        if "sightseeing" not in tags:
+            tags.append("sightseeing")
+        rid = r.get("id") or r.get("place_id") or title.lower()
+
         items.append({
-            "id": r.get("id") or r.get("place_id") or title.lower(),
+            "id": rid,
             "title": title,
-            "score": float(r.get("score") or r.get("rating") or 0.0),
+            "score": score,
             "location": city,
             "tags": tags,
-            "lat": lat, "lng": lng,
+            "lat": lat,
+            "lng": lng,
             "meta": r,
         })
     return items
@@ -198,7 +233,8 @@ def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit:
     seen, dedup = set(), []
     for it in out:
         k = it["id"]
-        if k in seen: continue
+        if k in seen:
+            continue
         seen.add(k); dedup.append(it)
     return dedup[:limit]
 
@@ -220,8 +256,9 @@ def _merge_dedupe_fallback(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]
     out, seen = [], set()
     for g in groups:
         for it in g or []:
-            key = str(it.get("id") or "").strip() or (it.get("title","").strip().lower())
-            if key in seen: continue
+            key = str(it.get("id") or "").strip() or (it.get("title", "").strip().lower())
+            if key in seen:
+                continue
             seen.add(key); out.append(it)
     return out
 
@@ -230,61 +267,70 @@ def _rank_fallback(items: List[Dict[str, Any]], prefs: Dict[str, Any] | None = N
     for it in items:
         it2 = dict(it); it2["rank_score"] = float(it.get("score") or 0.0)
         iz.append(it2)
-    iz.sort(key=lambda x: (x.get("rank_score",0.0), x.get("score",0.0), x.get("title","")), reverse=True)
+    iz.sort(key=lambda x: (x.get("rank_score", 0.0), x.get("score", 0.0), x.get("title", "")), reverse=True)
     return iz
 
+# ------------------------------------------------------------------------------
+# LLM composition using the separate client
+# ------------------------------------------------------------------------------
+def _llm_enabled() -> bool:
+    return USE_LLM and GeminiClient.available() and (
+        os.getenv("GOOGLE_GEMINI_API_KEY") or os.getenv("GOOGLE_GEMINI_API_KEY")
+    )
+
 async def _compose_day_one(city: str, items: List[Dict[str, Any]]) -> List[ItineraryItem] | None:
-    if not (USE_LLM and GENAI_API_KEY and GenAIAsyncClient is not None):
-        return None
-    client = GenAIAsyncClient(api_key=GENAI_API_KEY)
-    try:
-        model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
-        prompt = f"""{_get_system_prompt()}
+    # if not _llm_enabled():
+    #     return None
+
+    client = GeminiClient.from_env()
+    prompt = f"""{_get_system_prompt()}
 City: {city}
-Candidates: {json.dumps(items)}
+Candidates: {json.dumps(items, ensure_ascii=False)}
 Return ONLY JSON:
 {{"itinerary":[{{"day":1,"start_time":"09:00","end_time":"11:00","title":"...", "location":"{city}","tags":["sightseeing"]}},{{"day":1,"start_time":"12:30","end_time":"13:30","title":"...", "location":"{city}","tags":["dining"]}}]}}
 """
-        resp = await client.models.generate_content(model=model_name, contents=[prompt])
-        text = getattr(resp, "text", None)
-        if not text:
-            cand0 = (getattr(resp, "candidates", None) or [{}])[0]
-            text = (cand0.get("content", {}).get("parts", [{}])[0].get("text"))
-        data = _coerce_json(text or "{}")
+    try:
+        data = await client.generate_json(prompt)
         its = data.get("itinerary") or []
         return [ItineraryItem(**i) for i in its if isinstance(i, dict)]
     except Exception:
         return None
-    finally:
-        try:
-            await client.close()
-        except Exception:
-            pass
 
 def _fallback_day_one(city: str, items: List[Dict[str, Any]]) -> List[ItineraryItem]:
     sight = next((x for x in items if "sightseeing" in [t.lower() for t in x.get("tags", [])]), None) or (items[0] if items else None)
     dine  = next((x for x in items if "dining" in [t.lower() for t in x.get("tags", [])]), None)
     out: List[ItineraryItem] = []
-    if sight: out.append(ItineraryItem(day=1,start_time="09:00",end_time="11:00",title=sight.get("title","Sight"),location=city,tags=["sightseeing"], meta={"lat": sight.get("lat"), "lng": sight.get("lng")}))
-    if dine:  out.append(ItineraryItem(day=1,start_time="12:30",end_time="13:30",title=dine.get("title","Lunch"),location=city,tags=["dining"], meta={"lat": dine.get("lat"), "lng": dine.get("lng")}))
+    if sight:
+        out.append(ItineraryItem(day=1, start_time="09:00", end_time="11:00",
+                                 title=sight.get("title","Sight"), location=city,
+                                 tags=["sightseeing"], meta={"lat": sight.get("lat"), "lng": sight.get("lng")}))
+    if dine:
+        out.append(ItineraryItem(day=1, start_time="12:30", end_time="13:30",
+                                 title=dine.get("title","Lunch"), location=city,
+                                 tags=["dining"], meta={"lat": dine.get("lat"), "lng": dine.get("lng")}))
     return out
 
+# ------------------------------------------------------------------------------
+# Endpoint
+# ------------------------------------------------------------------------------
 @app.post("/plan_experience", response_model=PlannerResponse)
-async def plan_experience(req: PlannerRequest,
-                          idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")):
+async def plan_experience(
+    req: PlannerRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")
+):
     if not req.destination:
         raise HTTPException(400, "destination_required")
 
     city = req.destination
-    timeout = httpx.Timeout(float(os.getenv("PER_CALL_TIMEOUT_SECS","10.0")), connect=2.0)
+    timeout = httpx.Timeout(PER_CALL_TIMEOUT_SECS, connect=2.0)
     headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-    sem = asyncio.Semaphore(int(os.getenv("MAX_PARALLEL_CALLS","4")))
+    sem = asyncio.Semaphore(MAX_PARALLEL_CALLS)
 
     async def _post(cli: ServiceClient, path: str, payload: Dict[str, Any]):
         async with sem:
             return await cli.post_json(path, json=payload, extra_headers=headers, timeout=timeout)
 
-    fan_key = f"planner:fan:v2:{city}:{hash(json.dumps(req.prefs, sort_keys=True))}:{int(os.getenv('RESULT_LIMIT','12'))}"
+    fan_key = f"planner:fan:v2:{city}:{hash(json.dumps(req.prefs, sort_keys=True))}:{RESULT_LIMIT}"
     cached = await cache_get(fan_key)
     if cached:
         try:
@@ -293,7 +339,7 @@ async def plan_experience(req: PlannerRequest,
         except Exception:
             sights_items = dining_items = []
     else:
-        sight_payload = {"city": city, "prefs": req.prefs, "limit": min(int(os.getenv('RESULT_LIMIT','12')), 12)}
+        sight_payload = {"city": city, "prefs": req.prefs, "limit": min(RESULT_LIMIT, 12)}
         dining_payload = {
             "locations": [{
                 "city": city,
@@ -312,19 +358,24 @@ async def plan_experience(req: PlannerRequest,
         }
         results, _ = await _gather(tasks)
         sights_items = _normalize_sight_items(results.get("sights_raw"), city)
-        dining_items = _normalize_dining_items_from_suggest(results.get("dining_raw") or {}, city, min(int(os.getenv('RESULT_LIMIT','12')), 12))
+        dining_items = _normalize_dining_items_from_suggest(results.get("dining_raw") or {}, city, min(RESULT_LIMIT, 12))
         await cache_set(fan_key, json.dumps({"sights": sights_items, "dining": dining_items}), ttl=300)
+
+    try:
+        import utilities as planner_utils  # optional
+    except Exception:
+        planner_utils = None
 
     merged = _call_or_fallback("merge_deduplicate_items", planner_utils, [sights_items, dining_items], _merge_dedupe_fallback)
     merged = _call_or_fallback("clamp_budget", planner_utils, [merged, req.budget], lambda items, budget: items)
     ranked = _call_or_fallback("score_and_rank_results", planner_utils, [merged, req.prefs], _rank_fallback)
-    top    = _call_or_fallback("select_top_k", planner_utils, [ranked, min(int(os.getenv('RESULT_LIMIT','12')), 12)], lambda items, k: items[:k])
+    top    = _call_or_fallback("select_top_k", planner_utils, [ranked, min(RESULT_LIMIT, 12)], lambda items, k: items[:k])
 
     itinerary = await _compose_day_one(city, top[:8])
     if not itinerary:
         itinerary = _fallback_day_one(city, top)
 
-    # Persist itinerary
+    # Persist (non-fatal)
     try:
         async with get_session() as s:
             it_id = await insert_itinerary(s, req.user_id, city, req.model_dump())
@@ -333,9 +384,8 @@ async def plan_experience(req: PlannerRequest,
     except Exception as e:
         print("planner db error:", e)
 
-    # === FIX: send coordinates to transport-service ===
+    # Optional transport notification (non-fatal)
     def _lookup_coords(title: str) -> Optional[Dict[str, float]]:
-        # prefer exact title match among ranked/top lists
         for src in top:
             if str(src.get("title","")).strip().lower() == title.strip().lower():
                 lat, lng = src.get("lat"), src.get("lng")
@@ -347,7 +397,6 @@ async def plan_experience(req: PlannerRequest,
     for it in itinerary:
         coords = (_lookup_coords(it.title) or
                   ({"lat": it.meta.get("lat"), "lng": it.meta.get("lng")} if it.meta else None))
-        # Only include items with coordinates
         if coords and coords.get("lat") is not None and coords.get("lng") is not None:
             transport_items.append({
                 "id": None,
@@ -367,6 +416,10 @@ async def plan_experience(req: PlannerRequest,
             }))
         except Exception:
             pass
-    # If no coords available, we simply skip calling transport (avoid 400s)
 
     return PlannerResponse(itinerary=itinerary, errors={})
+
+# ------------------------------------------------------------------------------
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8005)

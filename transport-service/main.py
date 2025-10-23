@@ -276,3 +276,7 @@ async def manage_day_wise_itinerary(
         totals={"distance_m": total_m, "duration_sec": total_s, "stops": len(out)},
         errors={}
     )
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8007)
