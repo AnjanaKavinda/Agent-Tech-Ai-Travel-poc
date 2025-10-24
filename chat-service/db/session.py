@@ -1,17 +1,31 @@
 # chat-service/db/session.py
 from __future__ import annotations
 
-import asyncio
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    create_async_engine,
+    async_sessionmaker,
+)
 from sqlalchemy import text
 
-import os
+# -------------------------------------------------------------------
+# DATABASE_URL
+# -------------------------------------------------------------------
+# Default to localhost for local (PyCharm) runs. Override via env when in Docker:
+#   DATABASE_URL=postgresql+asyncpg://postgres:postgres@user-db:5432/postgres
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres",
+)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@user-db:5432/postgres")
-
+# -------------------------------------------------------------------
+# Engine & Session
+# -------------------------------------------------------------------
 engine: AsyncEngine = create_async_engine(
     DATABASE_URL,
     pool_pre_ping=True,
@@ -19,20 +33,41 @@ engine: AsyncEngine = create_async_engine(
 )
 
 SessionLocal = async_sessionmaker(
-    engine, class_=AsyncSession, expire_on_commit=False, autoflush=False, autocommit=False
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autoflush=False,
+    autocommit=False,
 )
 
 @asynccontextmanager
 async def get_session() -> AsyncIterator[AsyncSession]:
-    s = SessionLocal()
+    """
+    Async session context manager. Rolls back on error and always closes.
+    """
+    session = SessionLocal()
     try:
-        yield s
+        yield session
+        # Commit is controlled by caller (so they can batch). Example:
+        # async with get_session() as s:
+        #     ... await s.commit()
+    except Exception:
+        # Let caller decide to handle, but ensure the transaction is clean.
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        raise
     finally:
-        await s.close()
+        await session.close()
 
+# -------------------------------------------------------------------
+# Schema management
+# -------------------------------------------------------------------
 async def ensure_schema() -> None:
     """
-    Create minimal tables if they don't exist. (Idempotent)
+    Create minimal tables if they don't exist. Idempotent.
+    Uses exec_driver_sql to allow multiple statements.
     """
     create_sql = """
     CREATE TABLE IF NOT EXISTS conversations (
@@ -51,8 +86,19 @@ async def ensure_schema() -> None:
     );
     """
     async with engine.begin() as conn:
-        await conn.execute(text(create_sql))
+        # exec_driver_sql supports multi-statement strings in async mode
+        await conn.exec_driver_sql(create_sql)
 
-async def ping_db() -> None:
-    async with engine.begin() as conn:
-        await conn.execute(text("SELECT 1"))
+# -------------------------------------------------------------------
+# Health check
+# -------------------------------------------------------------------
+async def ping_db() -> bool:
+    """
+    Return True if DB is reachable, False otherwise.
+    """
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        return False

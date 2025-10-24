@@ -176,6 +176,7 @@ async def health():
 
 @app.post("/suggest", response_model=RestaurantSearchResponse)
 async def suggest(req: RestaurantSearchRequest):
+    print("Calling suggest------------------API")
     if not GOOGLE_PLACES_API_KEY:
         raise HTTPException(500, "GOOGLE_PLACES_API_KEY not configured")
 
@@ -290,6 +291,7 @@ async def suggest(req: RestaurantSearchRequest):
                 except Exception:
                     pass
 
+            print(city_result,"print city result-=----------------------------")
             out.append(city_result)
 
     return RestaurantSearchResponse(restaurants=out)

@@ -67,8 +67,8 @@ app = FastAPI(title="travel-planner-service", version="1.0.1")
 SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
 HEADERS = {"X-Service-Auth": SERVICE_TOKEN}
 
-SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://sightseeing-service:8000")
-DINING_URL      = os.getenv("DINING_URL", "http://dining-service:8000")
+SIGHTSEEING_URL = os.getenv( "http://sightseeing-service:8003")
+DINING_URL      = os.getenv( "http://dining-service:8004")
 TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://transport-service:8000")
 
 sight_cli = ServiceClient(SIGHTSEEING_URL, HEADERS)
@@ -152,13 +152,43 @@ async def _startup():
 
 def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
-    raw_list = raw.get("results", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+
+    # Accept multiple shapes:
+    # - sightseeing-service: {"items":[...]}
+    # - legacy: {"results":[...]}
+    # - raw list: [...]
+    if isinstance(raw, dict):
+        raw_list = raw.get("items") or raw.get("results") or []
+    elif isinstance(raw, list):
+        raw_list = raw
+    else:
+        raw_list = []
+
     for r in raw_list:
-        title = r.get("title") or r.get("name") or "Sight"
-        loc = (r.get("geometry") or {}).get("location") if isinstance(r, dict) else None
-        lat = (loc or {}).get("lat"); lng = (loc or {}).get("lng")
-        tags  = [t.lower() for t in (r.get("tags") or [])]
-        if "sightseeing" not in tags: tags.append("sightseeing")
+        # title could be under several shapes (Places v1 uses displayName.text)
+        title = (
+            r.get("title")
+            or (r.get("displayName") or {}).get("text")
+            or r.get("name")
+            or "Sight"
+        )
+
+        # coord shapes:
+        # - sightseeing-service Item: {"lat":..., "lng":...}
+        # - Places v1 raw: {"location":{"latitude":..,"longitude":..}}
+        # - Places v1 adapted: {"geometry":{"location":{"lat":..,"lng":..}}}
+        loc = (
+            (r.get("geometry") or {}).get("location")
+            or (r.get("location") or {})
+        )
+        lat = loc.get("lat") or loc.get("latitude")
+        lng = loc.get("lng") or loc.get("longitude")
+
+        # tags / types
+        tags = [t.lower() for t in (r.get("tags") or r.get("types") or [])]
+        if "sightseeing" not in tags:
+            tags.append("sightseeing")
+
         items.append({
             "id": r.get("id") or r.get("place_id") or title.lower(),
             "title": title,
@@ -169,6 +199,7 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
             "meta": r,
         })
     return items
+
 
 def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit: int) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
@@ -310,6 +341,7 @@ async def plan_experience(req: PlannerRequest,
             "sights_raw": asyncio.create_task(_post(sight_cli, "/search", sight_payload)),
             "dining_raw": asyncio.create_task(_post(dining_cli, "/suggest", dining_payload)),
         }
+        print(tasks,"processing...")
         results, _ = await _gather(tasks)
         sights_items = _normalize_sight_items(results.get("sights_raw"), city)
         dining_items = _normalize_dining_items_from_suggest(results.get("dining_raw") or {}, city, min(int(os.getenv('RESULT_LIMIT','12')), 12))
@@ -370,3 +402,7 @@ async def plan_experience(req: PlannerRequest,
     # If no coords available, we simply skip calling transport (avoid 400s)
 
     return PlannerResponse(itinerary=itinerary, errors={})
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8005)

@@ -138,6 +138,7 @@ def _normalize(results: List[Dict[str, Any]]) -> List[Item]:
 
 @app.post("/search", response_model=SearchResponse)
 async def search(req: SearchRequest) -> SearchResponse:
+    print("Calling Search------------------API")
     city = (req.city or "").strip()
     if not city:
         raise HTTPException(400, "missing_city")
@@ -161,4 +162,4 @@ def jsonable(d: Dict[str, Any]) -> str:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8004)
+    uvicorn.run(app, host="0.0.0.0", port=8003)
