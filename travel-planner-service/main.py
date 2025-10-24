@@ -67,8 +67,10 @@ app = FastAPI(title="travel-planner-service", version="1.0.1")
 SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
 HEADERS = {"X-Service-Auth": SERVICE_TOKEN}
 
-SIGHTSEEING_URL = os.getenv( "http://sightseeing-service:8003")
-DINING_URL      = os.getenv( "http://dining-service:8004")
+SIGHTSEEING_URL =  "http://sightseeing-service:8003"
+#SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://sightseeing-service:8003")
+DINING_URL      =  "http://dining-service:8004"
+#DINING_URL      = os.getenv("DINING_URL", "http://dining-service:8004")
 TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://transport-service:8000")
 
 sight_cli = ServiceClient(SIGHTSEEING_URL, HEADERS)
