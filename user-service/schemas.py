@@ -1,17 +1,24 @@
 from __future__ import annotations
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
-
 class PreferencesIn(BaseModel):
     user_id: str
-    walking_level: Optional[str] = None
-    diet: List[str] = Field(default_factory=list)
+    walking_level: Optional[str] = None        # "Low" | "Medium" | "High"
+    diet: Optional[str] = None                 # simple string (or None)
     hotel_stars_min: Optional[int] = None
     per_day_budget: Optional[float] = None
-    accessibility: Dict[str, Any] = Field(default_factory=dict)
-    policy: Dict[str, Any] = Field(default_factory=dict)
+    favourite_country: Optional[str] = None
+    favourite_food: Optional[str] = None
 
-class PreferencesOut(PreferencesIn): pass
+class PreferencesOut(BaseModel):
+    user_id: str
+    walking_level: Optional[str] = None
+    diet: Optional[str] = None
+    hotel_stars_min: Optional[int] = None
+    per_day_budget: Optional[float] = None
+    favourite_country: Optional[str] = None
+    favourite_food: Optional[str] = None
+    updated_at: Optional[str] = None
 
 class ItineraryItemIn(BaseModel):
     day: int

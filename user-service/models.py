@@ -4,16 +4,6 @@ from sqlalchemy import Column, String, Integer, Float, DateTime, JSON, ForeignKe
 from sqlalchemy.orm import relationship
 from .database import Base
 
-class UserPreference(Base):
-    __tablename__ = "user_preferences"
-    user_id = Column(String, primary_key=True, index=True)
-    walking_level = Column(String, nullable=True)
-    diet = Column(JSON, nullable=False, default=list)
-    hotel_stars_min = Column(Integer, nullable=True)
-    per_day_budget = Column(Float, nullable=True)
-    accessibility = Column(JSON, nullable=False, default=dict)
-    policy = Column(JSON, nullable=False, default=dict)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 class Itinerary(Base):
     __tablename__ = "itineraries"
