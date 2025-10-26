@@ -1,14 +1,26 @@
+# transport-service/main.py
+
 from __future__ import annotations
 import os
 import asyncio
-from typing import Dict, Any
+import logging
+from typing import Dict, Any, List, DefaultDict
+from collections import defaultdict
+from datetime import datetime, date
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
-# ✅ Keep your existing schemas and utilities exactly as-is.
-# These MUST exist in your codebase and provide the models & functions you already implemented.
-from utilit_system_instructions_schemas import TravelPlanRequest, TravelPlanResponse  # noqa: F401
-from utilities import (  # noqa: F401
+# Schemas
+from utilit_system_instructions_schemas import (
+    TravelPlanRequest,
+    TravelPlanResponse,
+    CandidatePlanRequest,
+    CandidatePlanResponse,
+)
+
+# Utilities (reuse your existing helpers)
+from utilities import (
     initialize_user_state,
     extract_hierarchy,
     build_location_ids_hierarchy,
@@ -24,75 +36,330 @@ from utilities import (  # noqa: F401
     get_cities_data_for_updates,
     run_all_update_funcs,
     update_ideal_num_of_days,
+    generate_single_city_itinerary_via_llm,
 )
 
-# ---------------------------------------------------------------------------------
-# FastAPI app
-# ---------------------------------------------------------------------------------
-app = FastAPI(title="transport-service", version="v1-beta")
+# ------------------------------------------------------------------------------
+# Logging
+# ------------------------------------------------------------------------------
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(asctime)s %(levelname)s transport %(message)s"
+)
+logger = logging.getLogger("transport-service")
 
-# ---------------------------------------------------------------------------------
-# Global user state — now guarded by per-user locks to avoid race conditions.
-# ---------------------------------------------------------------------------------
-# In-memory state; for production you can later back this with Redis (optional).
-# We keep it here to preserve your old behavior exactly.
+# ------------------------------------------------------------------------------
+# FastAPI app
+# ------------------------------------------------------------------------------
+app = FastAPI(title="transport-service", version="v2-candidates-comprehensive")
+
+# ------------------------------------------------------------------------------
+# Error handlers (centralized, with consistent JSON payloads)
+# ------------------------------------------------------------------------------
+@app.exception_handler(HTTPException)
+async def http_exc_handler(_: Request, exc: HTTPException):
+    logger.warning("HTTPException %s: %s", exc.status_code, exc.detail)
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+@app.exception_handler(Exception)
+async def unhandled_exc_handler(_: Request, exc: Exception):
+    logger.exception("Unhandled error: %s", exc)
+    return JSONResponse(status_code=500, content={"detail": "internal_error"})
+
+# ------------------------------------------------------------------------------
+# Global user state — guarded by per-user locks
+# ------------------------------------------------------------------------------
 _global_user_states: Dict[str, Dict[str, Any]] = {}
 _user_locks: Dict[str, asyncio.Lock] = {}
 
-
 def _get_user_lock(user_id: str) -> asyncio.Lock:
-    # Create one lock per user to serialize access to that user’s state
     lock = _user_locks.get(user_id)
     if lock is None:
         lock = asyncio.Lock()
         _user_locks[user_id] = lock
     return lock
 
-
-# ---------------------------------------------------------------------------------
-# Health / readiness (safe for k8s / gateway checks)
-# ---------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+# Health / readiness
+# ------------------------------------------------------------------------------
 @app.get("/healthz")
 async def healthz() -> Dict[str, str]:
     return {"status": "ok"}
 
-
 @app.get("/readyz")
 async def readyz() -> Dict[str, str]:
-    # Add DB/Redis checks here later if needed; keeping simple to mirror current service
     return {"status": "ready"}
 
+# ------------------------------------------------------------------------------
+# Helpers: adapt travel-planner "candidates" → full experiences hierarchy
+# ------------------------------------------------------------------------------
+def _avg_coord(pairs: List[List[float]]) -> List[float]:
+    pts = [
+        p for p in pairs
+        if isinstance(p, (list, tuple)) and len(p) == 2
+        and isinstance(p[0], (int, float)) and isinstance(p[1], (int, float))
+    ]
+    if not pts:
+        return [0.0, 0.0]  # NEVER return []
+    lat = sum(p[0] for p in pts) / len(pts)
+    lng = sum(p[1] for p in pts) / len(pts)
+    return [lat, lng]
 
-# ---------------------------------------------------------------------------------
-# MAIN ENDPOINT — preserved EXACT path and models from your old service
-# ---------------------------------------------------------------------------------
-@app.post(
-    "/manage_day_wise_itinerary",
-    response_model=TravelPlanResponse,
-    summary="Retrieve Comprehensive Day wise Itinerary Travel Plan",
-)
-async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
-    """
-    Upgraded version of your original endpoint that:
-      • Preserves your full business logic and utilities
-      • Adds concurrency safety with a per-user asyncio.Lock
-      • Keeps state semantics identical (first-time vs update paths)
-      • Avoids any mock data — all outputs come from your real utility pipeline
-    """
+def _norm_coords(val: Any) -> List[float]:
+    if not val:
+        return []
+    if isinstance(val, dict) and "latitude" in val and "longitude" in val:
+        try:
+            return [float(val["latitude"]), float(val["longitude"])]
+        except Exception:
+            return []
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        try:
+            return [float(val[0]), float(val[1])]
+        except Exception:
+            return []
+    return []
 
+def _ensure_str(v: Any, fallback: str) -> str:
+    return v.strip() if isinstance(v, str) and v.strip() else fallback
+
+def _experiences_from_candidates(
+    city: str,
+    candidates: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """
+    Build the nested structure (countries → regions → cities → experiences).
+    Always set a city centroid and backfill missing exp coordinates with it.
+    """
+    items: List[Dict[str, Any]] = []
+
+    if isinstance(candidates, dict):
+        for key in ("items", "sights", "sightseeing", "dining", "poi", "by_day", "grouped"):
+            if key in candidates:
+                val = candidates[key]
+                if key == "grouped" and isinstance(val, dict):
+                    for sub in ("sights", "sightseeing", "dining"):
+                        if sub in val and isinstance(val[sub], list):
+                            items.extend(val[sub])
+                elif key == "by_day" and isinstance(val, list):
+                    for day in val:
+                        if isinstance(day, list):
+                            items.extend(day)
+                elif isinstance(val, list):
+                    items.extend(val)
+
+    if not items and isinstance(candidates, list):
+        items = candidates
+
+    if not items:
+        raise HTTPException(status_code=400, detail="No candidate items found to build experiences.")
+
+    country_id = "country_01"
+    region_id = "region_01"
+
+    city_buckets: DefaultDict[str, Dict[str, Any]] = defaultdict(
+        lambda: {"id": None, "name": None, "coordinates": [], "experiences": [], "_pts": []}
+    )
+
+    def _push(it: Dict[str, Any]):
+        c_id = (
+            it.get("city_id") or it.get("cityId") or it.get("city_code")
+            or it.get("cityCode") or "city_01"
+        )
+        c_name = it.get("city_name") or it.get("cityName") or it.get("city") or city or "Trip City"
+
+        coords = _norm_coords(it.get("coordinates") or it.get("location"))
+        if not coords:
+            lat = it.get("lat") or it.get("latitude")
+            lng = it.get("lng") or it.get("lon") or it.get("longitude")
+            if lat is not None and lng is not None:
+                coords = _norm_coords([lat, lng])
+
+        city_entry = city_buckets[c_id]
+        if city_entry["id"] is None:
+            city_entry["id"] = _ensure_str(c_id, "city_01")
+        if city_entry["name"] is None:
+            city_entry["name"] = _ensure_str(c_name, "Trip City")
+        if coords:
+            city_entry["_pts"].append(coords)
+
+        exp_id = it.get("id") or it.get("experience_id") or it.get("code") or f"exp_{len(city_entry['experiences'])+1}"
+        exp_name = it.get("name") or it.get("title") or "Experience"
+        desc = it.get("description") or it.get("summary") or (it.get("meta", {}) or {}).get("raw", {}).get("description") or ""
+        ops = it.get("operation_hours") or it.get("hours") or (it.get("meta", {}) or {}).get("raw", {}).get("open_hours") or "N/A"
+        time_bound = bool(it.get("time_bound", False))
+        fixed_location = bool(it.get("fixed_location", True))
+
+        city_entry["experiences"].append({
+            "id": exp_id,
+            "name": exp_name,
+            "description": desc,
+            "operation_hours": ops,
+            "time_bound": time_bound,
+            "fixed_location": fixed_location,
+            "coordinates": coords,  # may be empty; backfilled below
+        })
+
+    for it in items:
+        if isinstance(it, dict):
+            _push(it)
+
+    for c in city_buckets.values():
+        c["coordinates"] = _avg_coord(c["_pts"])
+        centroid = c["coordinates"] if c["coordinates"] else [0.0, 0.0]
+        for exp in c["experiences"]:
+            ecoords = exp.get("coordinates")
+            if not (isinstance(ecoords, (list, tuple)) and len(ecoords) == 2):
+                exp["coordinates"] = centroid
+        c.pop("_pts", None)
+
+    countries: List[Dict[str, Any]] = [{
+        "id": country_id,
+        "name": "Trip Country",
+        "regions": [{
+            "id": region_id,
+            "name": "Trip Region",
+            "cities": list(city_buckets.values())
+        }]
+    }]
+    return countries
+
+def _fallback_city_order(experiences_data: List[Dict[str, Any]]) -> List[str]:
+    order: List[str] = []
+    try:
+        for country in experiences_data:
+            for region in country.get("regions", []):
+                for city in region.get("cities", []):
+                    cid = city.get("id")
+                    if isinstance(cid, str):
+                        order.append(cid)
+    except Exception:
+        pass
+    return order
+
+def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: str = "City") -> Dict[str, Any]:
+    """
+    If the LLM produced fewer than requested days, append simple leisure days so
+    the consumer always receives exactly `total_days`.
+    """
+    try:
+        current = len(day_wise or {})
+        if total_days and current < total_days:
+            logger.info("padding itinerary days: current=%s, requested=%s", current, total_days)
+            for d in range(current + 1, total_days + 1):
+                key = f"Day {d}"
+                day_id = f"day_{d}"
+                day_wise[key] = {
+                    "day_id": day_id,
+                    "title": "Leisure / Flex Day",
+                    "description": "Flexible time for rest or optional activities.",
+                    "blocks": [{
+                        "block_id": f"{day_id}_block_1",
+                        "block_name": "morning",
+                        "title": "Leisure morning",
+                        "description": "Free time; explore at your own pace.",
+                        "experiences_time_allocation": {},
+                        "reason": "Pad to requested total days.",
+                        "country_id": "country_01",
+                        "region_id": "region_01",
+                        "city_id": "city_01",
+                    }, {
+                        "block_id": f"{day_id}_block_2",
+                        "block_name": "afternoon",
+                        "title": "Optional sightseeing",
+                        "description": "Choose any site of interest or relax.",
+                        "experiences_time_allocation": {},
+                        "reason": "Pad to requested total days.",
+                        "country_id": "country_01",
+                        "region_id": "region_01",
+                        "city_id": "city_01",
+                    }, {
+                        "block_id": f"{day_id}_block_3",
+                        "block_name": "evening",
+                        "title": "Dinner & wind down",
+                        "description": "Enjoy dinner and plan the next day.",
+                        "experiences_time_allocation": {},
+                        "reason": "Pad to requested total days.",
+                        "country_id": "country_01",
+                        "region_id": "region_01",
+                        "city_id": "city_01",
+                    }]
+                }
+    except Exception as e:
+        logger.exception("failed to pad itinerary days: %s", e)
+    return day_wise
+
+# ------------------------------------------------------------------------------
+# Day-count helpers (robust to date or str)
+# ------------------------------------------------------------------------------
+def _to_date(x) -> date | None:
+    if isinstance(x, date):
+        return x
+    if isinstance(x, str) and x.strip():
+        try:
+            return datetime.fromisoformat(x.strip()).date()
+        except Exception:
+            try:
+                return datetime.strptime(x.strip(), "%Y-%m-%d").date()
+            except Exception:
+                return None
+    return None
+
+def _compute_requested_total_days(req) -> int | None:
+    """
+    Compute total days from req.date_range (dict OR object with .start_date/.end_date),
+    or fall back to prefs.{trip_days,total_days,days}. Returns None if not computable.
+    """
+    dr = getattr(req, "date_range", None)
+    sd = ed = None
+
+    if dr:
+        # dict-like
+        if isinstance(dr, dict):
+            sd = _to_date(dr.get("start_date"))
+            ed = _to_date(dr.get("end_date"))
+        else:
+            # Pydantic model or any object with attrs
+            try:
+                sd = _to_date(getattr(dr, "start_date", None))
+                ed = _to_date(getattr(dr, "end_date", None))
+            except Exception:
+                sd = ed = None
+
+    if sd and ed and ed >= sd:
+        days = (ed - sd).days + 1
+        if days > 0:
+            logger.info("computed requested_total_days from date_range: %s (start=%s end=%s)", days, sd, ed)
+            return days
+    else:
+        logger.info("date_range not usable for day count (type=%s value=%s)", type(dr).__name__, dr)
+
+    if isinstance(req.prefs, dict):
+        for k in ("trip_days", "total_days", "days"):
+            v = req.prefs.get(k)
+            try:
+                v_int = int(v)
+                if v_int > 0:
+                    logger.info("computed requested_total_days from prefs.%s: %s", k, v_int)
+                    return v_int
+            except Exception:
+                pass
+
+    logger.info("requested_total_days not provided; no padding will be applied")
+    return None
+
+# ------------------------------------------------------------------------------
+# Core — factored to call from two endpoints
+# ------------------------------------------------------------------------------
+async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelPlanResponse:
     user_id = request.user_id
-    print(f"Received request from user: {user_id}")
-
-    # Per-user lock to avoid races on the shared global state
     lock = _get_user_lock(user_id)
     async with lock:
         user_state = _global_user_states.get(user_id) or initialize_user_state()
         firsttime: bool = bool(user_state.get("firsttime", True))
 
         if firsttime:
-            # ---------------------------------------------------------------------------------
-            # FIRST-TIME FLOW — identical logic, organized & guarded
-            # ---------------------------------------------------------------------------------
             experiences_data = request.experiences
             itinerary_country_updates = request.itinerary_country_updates
             itinerary_region_updates = request.itinerary_region_updates
@@ -101,6 +368,9 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
             new_experiences_by_city = request.new_experiences_by_city
             remove_experiences_by_city = request.remove_experiences_by_city
             considerations = request.considerations
+
+            logger.info("initial run: user=%s, experiences_countries=%s",
+                        user_id, len(experiences_data or []))
 
             location_hierarchy = extract_hierarchy(experiences_data)
             id_map = build_location_ids_hierarchy(experiences_data)
@@ -125,9 +395,18 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
                 considerations,
             )
 
+            if not high_level_itinerary:
+                logger.error("LLM failed to produce high-level itinerary (user=%s)", user_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="downstream_error: could not generate high-level itinerary"
+                )
+
             route_optz_reslt = sanitize_route_data(route_optz_reslt)
 
             city_order = merge_city_ids(high_level_itinerary.get("segments"))
+            if not city_order:
+                city_order = _fallback_city_order(experiences_data)
 
             city_days = await get_ideal_num_of_days(
                 route_optz_reslt,
@@ -151,7 +430,6 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
             itinerary_by_city_data = city_level_itinerary.copy()
             final_itinerary = restructure_itinerary_by_day(itinerary_by_city_data)
 
-            # persist back to shared state (within the lock)
             user_state["high_level_itinerary"] = high_level_itinerary
             user_state["city_order"] = city_order
             user_state["route_optz"] = route_optz_reslt
@@ -160,9 +438,6 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
             user_state["exp_object"] = experiences_data
 
         else:
-            # ---------------------------------------------------------------------------------
-            # UPDATE FLOW — same logic as your old code
-            # ---------------------------------------------------------------------------------
             last_high_level_itinerary = user_state["high_level_itinerary"]
             last_city_order = user_state["city_order"]
             last_route_optz = user_state["route_optz"]
@@ -188,6 +463,8 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
             itinerary_experience_updates = request.itinerary_experience_updates
             new_experiences_by_city = request.new_experiences_by_city
             remove_experiences_by_city = request.remove_experiences_by_city
+
+            logger.info("update run: user=%s", user_id)
 
             new_id_map = build_location_ids_hierarchy(new_experiences_data)
             new_location_hierarchy = extract_hierarchy(new_experiences_data)
@@ -218,7 +495,17 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
                 considerations,
             )
 
+            if not new_high_level_itinerary:
+                logger.error("LLM failed to update high-level itinerary (user=%s)", user_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="downstream_error: could not update high-level itinerary"
+                )
+
             new_cities_order = merge_city_ids(new_high_level_itinerary.get("segments"))
+            if not new_cities_order:
+                new_cities_order = _fallback_city_order(new_experiences_data)
+
             route_optz_reslt = sanitize_route_data(route_optz_reslt)
 
             if route_optz_reslt:
@@ -260,7 +547,6 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
             itinerary_by_city_data = new_city_level_itinerary.copy()
             final_itinerary = restructure_itinerary_by_day(itinerary_by_city_data)
 
-            # persist back to shared state (within the lock)
             user_state["high_level_itinerary"] = new_high_level_itinerary
             user_state["city_order"] = new_cities_order
             user_state["route_optz"] = route_optz_reslt
@@ -268,26 +554,126 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
             user_state["city_days"] = new_city_days
             user_state["exp_object"] = new_experiences_data
 
-        # mark first-time as completed
         user_state["firsttime"] = False
         _global_user_states[user_id] = user_state
 
-        # Build response
-        response = TravelPlanResponse(
+        logger.info(
+            "itinerary built: user=%s days=%s",
+            user_id, len(final_itinerary or {})
+        )
+
+        return TravelPlanResponse(
             user_id=user_id,
             raw_day_wise=final_itinerary,
-            summarized_day_wise="tool reports that all succeeded",  # keep your note
+            summarized_day_wise="tool reports that all succeeded",
             raw_high_level=None,
             summarized_high_level=None,
             ideal_route_object=user_state["route_optz"],
         )
-        return response
 
+# ------------------------------------------------------------------------------
+# NEW: endpoint that accepts the travel-planner payload (candidates)
+# ------------------------------------------------------------------------------
+@app.post(
+    "/plan_from_candidates",
+    response_model=TravelPlanResponse,
+    summary="Comprehensive plan (route-optimized) from travel-planner candidates payload",
+)
+async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
+    origin = req.origin or (req.prefs or {}).get("origin") or req.city
+    if not origin:
+        raise HTTPException(status_code=422, detail="origin (starting_location) is required")
+    if not req.user_id:
+        raise HTTPException(status_code=422, detail="user_id is required")
+    if not req.candidates:
+        raise HTTPException(status_code=422, detail="candidates are required")
 
-# ---------------------------------------------------------------------------------
-# Uvicorn entrypoint (local/dev)
-# ---------------------------------------------------------------------------------
+    # Compute requested total days (robust to dict OR Pydantic object; fallback to prefs)
+    requested_total_days = _compute_requested_total_days(req)
+    logger.info("requested_total_days=%s (type=%s)", requested_total_days, type(requested_total_days).__name__)
+
+    # Capture start/end as strings for considerations/logging (robust to dict or object)
+    dr = getattr(req, "date_range", None)
+    start_date_str = end_date_str = None
+    if dr:
+        if isinstance(dr, dict):
+            _sd = _to_date(dr.get("start_date"))
+            _ed = _to_date(dr.get("end_date"))
+        else:
+            _sd = _to_date(getattr(dr, "start_date", None))
+            _ed = _to_date(getattr(dr, "end_date", None))
+        start_date_str = _sd.isoformat() if _sd else None
+        end_date_str = _ed.isoformat() if _ed else None
+
+    # Build experiences from candidates
+    experiences = _experiences_from_candidates(req.city or "Trip City", req.candidates)
+
+    # Build considerations (include computed constraints)
+    considerations: List[str] = []
+    if isinstance(req.prefs, dict):
+        for k, v in req.prefs.items():
+            considerations.append(f"{k}: {v}")
+    if requested_total_days:
+        considerations.append(f"requested_total_days: {requested_total_days}")
+    if start_date_str and end_date_str:
+        considerations.append(f"requested_date_range: {start_date_str} to {end_date_str}")
+        considerations.append("strictly_allocate_days_to_fill_total: true")
+
+    travel_req = TravelPlanRequest(
+        user_id=req.user_id,
+        starting_location=[origin],
+        considerations=considerations or None,
+        experiences=experiences,
+        accomodations=None,
+        dinning=None,
+        flightis=None,
+        itinerary_country_updates=None,
+        new_countries_add=None,
+        countries_remove=None,
+        itinerary_region_updates=None,
+        new_regions_add_by_country=None,
+        regions_remove_by_country=None,
+        itinerary_city_updates=None,
+        new_cities_add_by_region=None,
+        cities_remove_by_region=None,
+        itinerary_experience_updates=None,
+        new_experiences_by_city=None,
+        remove_experiences_by_city=None,
+    )
+
+    logger.info(
+        "plan_from_candidates: user=%s city=%s requested_days=%s start=%s end=%s",
+        req.user_id, req.city, requested_total_days, start_date_str, end_date_str
+    )
+
+    resp = await _manage_day_wise_itinerary_core(travel_req)
+
+    # Hard guard: if LLM allocated fewer days, pad to total days
+    if requested_total_days:
+        # resp.raw_day_wise is mapping: "Day 1" → {...}
+        padded = _pad_to_total_days(dict(resp.raw_day_wise or {}), requested_total_days, req.city or "City")
+        resp.raw_day_wise = padded
+        logger.info(
+            "post-pad: user=%s final_days=%s (requested=%s)",
+            req.user_id, len(resp.raw_day_wise or {}), requested_total_days
+        )
+
+    return resp
+
+# ------------------------------------------------------------------------------
+# ORIGINAL endpoint (unchanged)
+# ------------------------------------------------------------------------------
+@app.post(
+    "/manage_day_wise_itinerary",
+    response_model=TravelPlanResponse,
+    summary="Retrieve Comprehensive Day-wise Itinerary Travel Plan",
+)
+async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
+    logger.info("manage_day_wise_itinerary: user=%s", request.user_id)
+    return await _manage_day_wise_itinerary_core(request)
+
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8007"))
+    logger.info("starting transport-service on 0.0.0.0:%s", port)
     uvicorn.run(app, host="0.0.0.0", port=port)

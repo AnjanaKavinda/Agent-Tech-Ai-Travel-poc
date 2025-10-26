@@ -1,16 +1,172 @@
+# ------------------------------------------------------------------------------
 # Python
+# ------------------------------------------------------------------------------
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 *.pyo
 *.pyd
 
-# Environments
-*/*-venv/
-*_venv/
-*-venv/
+# Virtual environments
+.venv/
+env/
 venv/
-**/.env
+ENV/
+.venv.bak/
+env.bak/
 
+# Jupyter / notebooks (if any)
+.ipynb_checkpoints/
+*.ipynb
 
-# Misc
+# ------------------------------------------------------------------------------
+# FastAPI / Uvicorn
+# ------------------------------------------------------------------------------
 *.log
+*.pid
+*.db
+*.sqlite3
+instance/
+*.db-journal
+
+# ------------------------------------------------------------------------------
+# Testing / Coverage
+# ------------------------------------------------------------------------------
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+*.pytest_cache/
+htmlcov/
+
+# ------------------------------------------------------------------------------
+# IDEs & Editors
+# ------------------------------------------------------------------------------
+# VS Code
+.vscode/
+.history/
+*.code-workspace
+
+# PyCharm / IntelliJ
+.idea/
+*.iml
+
+# Other editors
+*.swp
+*.swo
+*~
+
+# ------------------------------------------------------------------------------
+# Environment & Secrets
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!env.template
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+
+# ------------------------------------------------------------------------------
+# Docker
+# ------------------------------------------------------------------------------
+# Ignore Docker build context cache files
+**/.dockerignore
+**/Dockerfile~
+docker-compose.override.yml
+*.tar
+*.bak
+
+# Docker volumes or local data mounts
+/data/
+volumes/
+tmp/
+temp/
+
+# ------------------------------------------------------------------------------
+# Node / Frontend (if UI is bundled)
+# ------------------------------------------------------------------------------
+node_modules/
+dist/
+build/
+*.lock
+
+# ------------------------------------------------------------------------------
+# OS Generated Files
+# ------------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Icon?
+*.lnk
+desktop.ini
+
+# ------------------------------------------------------------------------------
+# Logs / Reports / Temp Files
+# ------------------------------------------------------------------------------
+logs/
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+*.swp
+
+# ------------------------------------------------------------------------------
+# Project Specific
+# ------------------------------------------------------------------------------
+# Ignore compiled assets, model weights, and cache data
+__output__/
+__cache__/
+artifacts/
+reports/
+datasets/
+media/
+uploads/
+
+# BraiEvo / AI Travel Planner specific cache
+*.sqlite
+*.db
+.cache/
+.travel_plan_cache/
+.debug_data/
+.temp_routes/
+
+# ------------------------------------------------------------------------------
+# Deployment / Cloud
+# ------------------------------------------------------------------------------
+*.env.local
+*.env.production
+secrets.json
+firebase.json
+gcloud.json
+credentials.json
+
+# ------------------------------------------------------------------------------
+# VSCode Workspace Settings
+# ------------------------------------------------------------------------------
+.vscode/
+.vscode-server/
+
+# ------------------------------------------------------------------------------
+# Python Packaging (if you build wheels)
+# ------------------------------------------------------------------------------
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST

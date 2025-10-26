@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import date
 
-# --- Request/Response Models (unchanged functionality) ---
+# --- Request/Response Models ---
 
 class ProximityDetail(BaseModel):
     latitude: float
@@ -52,6 +52,7 @@ class RestaurantDetails(BaseModel):
     phone_number: Optional[str] = None
     business_url: Optional[str] = None
     Maps_url: str
+    directions_url: str                           # <-- NEW
     open_hours: Optional[OpenHours] = None
     description: Optional[str] = None
     details: Optional[RestaurantDetailsExtra] = None

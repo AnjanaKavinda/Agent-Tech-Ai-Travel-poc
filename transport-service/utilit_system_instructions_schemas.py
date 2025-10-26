@@ -1,40 +1,89 @@
-from pydantic import BaseModel, Field
-
+from pydantic import BaseModel, Field, model_validator
 from typing import List, Optional, Union, Dict, Any
+from datetime import date
 
+# -----------------------------
+# Existing: Travel plan (full flow)
+# -----------------------------
+class TravelPlanRequest(BaseModel):
+    user_id: str
+
+    # NOTE: used by /manage_day_wise_itinerary and /plan_from_candidates
+    #       Must be a list (the code passes [origin]) – keep Optional for flexibility.
+    starting_location: Optional[List[str]] = Field(default=None)
+
+    # Full hierarchy that utilities expect (countries → regions → cities → experiences).
+    # Keep it flexible to avoid strict validation errors.
+    experiences: List[Dict[str, Any]]
+
+    # Optional extras we pass through to LLMs/tools
+    considerations: Optional[List[str]] = None
+
+    # These three are in your code with the same (typo’d) names; keep for compatibility
+    accomodations: Optional[Any] = None
+    dinning: Optional[Any] = None
+    flightis: Optional[Any] = None
+
+    # Update payloads (all optional and pass-through)
+    itinerary_country_updates: Optional[Dict[str, Any]] = None
+    new_countries_add: Optional[Dict[str, Any]] = None
+    countries_remove: Optional[Dict[str, Any]] = None
+
+    itinerary_region_updates: Optional[Dict[str, Any]] = None
+    new_regions_add_by_country: Optional[Dict[str, Any]] = None
+    regions_remove_by_country: Optional[Dict[str, Any]] = None
+
+    itinerary_city_updates: Optional[Dict[str, Any]] = None
+    new_cities_add_by_region: Optional[Dict[str, Any]] = None
+    cities_remove_by_region: Optional[Dict[str, Any]] = None
+
+    itinerary_experience_updates: Optional[Dict[str, Any]] = None
+    new_experiences_by_city: Optional[Dict[str, str]] = None
+    remove_experiences_by_city: Optional[Dict[str, str]] = None
 
 
 class TravelPlanResponse(BaseModel):
     user_id: str
-    raw_day_wise: Any
-    summarized_day_wise: Any
-    raw_high_level: Any
-    summarized_high_level: Any
-    ideal_route_object: Any
+    raw_day_wise: Dict[str, Any]
+    summarized_day_wise: Optional[str] = None
+    raw_high_level: Optional[Dict[str, Any]] = None
+    summarized_high_level: Optional[str] = None
+    ideal_route_object: Optional[Dict[str, Any]] = None
 
 
-class TravelPlanRequest(BaseModel):
+# -----------------------------
+# NEW: Candidates flow (travel-planner → transport)
+# -----------------------------
+class DateRange(BaseModel):
+    start_date: str
+    end_date: str
+
+
+class CandidatePlanRequest(BaseModel):
     user_id: str
-    starting_location: Optional[List[str]]
-    considerations: Optional[List[str]]
-    experiences: Any
-    accomodations: Optional[Any]
-    dinning: Optional[Any]
-    flightis: Optional[Any]
-    itinerary_country_updates: Optional[List[str]]
-    new_countries_add: Optional[Any]
-    countries_remove: Optional[Any]
-    itinerary_region_updates: Optional[List[str]]
-    new_regions_add_by_country: Optional[Any]
-    regions_remove_by_country: Optional[Any]
-    itinerary_city_updates: Optional[List[str]]
-    new_cities_add_by_region: Optional[Any]
-    cities_remove_by_region: Optional[Any]
-    itinerary_experience_updates: Optional[List[str]]
-    new_experiences_by_city: Optional[Any]
-    remove_experiences_by_city: Optional[Any]
+    city: Optional[str] = None
+
+    # Travel-planner payload sent to transport (flexible dict or list)
+    candidates: Any
+
+    # Optional wrapper metadata coming from planner
+    date_range: Optional[DateRange] = None
+    prefs: Optional[Dict[str, Any]] = None
+    budget: Optional[float] = None
+    pax: Optional[int] = None
+
+    # Optional; we still accept it here so planner can send it directly.
+    # /plan_from_candidates also falls back to prefs["origin"] or city.
+    origin: Optional[str] = None
 
 
+class CandidatePlanResponse(BaseModel):
+    user_id: str
+    # Day-wise blocks merged across cities (the main thing clients consume)
+    raw_day_wise: Dict[str, Any]
+    summarized_day_wise: Optional[str] = None
+    # Useful for debugging/UX when you want to show per-city detail
+    per_city_raw: Optional[Dict[str, Dict[str, Any]]] = None
 
 
 TIME_ALLOCATION_SYSTEM_INSTRUCTIONS = """
@@ -106,7 +155,6 @@ Example when only sequential days are available:
 
 """
 
-
 TIME_ALLOCATION_UPDATE_SYSTEM_INSTRUCTIONS = """
 You are an expert travel itinerary day allocator. 
 Your task is to update an existing city-day allocation plan based on new inputs, adjustments, or constraints. 
@@ -175,8 +223,6 @@ Example when only sequential days are available:
 }
 """
 
-
-
 UPDATES_GROUPING_SYSTEM_INSTRUCTIONS = """
 
 You are an intelligent assistant that processes travel itinerary updates at the city level.
@@ -241,7 +287,7 @@ Each city must contain two sections:
 
     - Do **not** simply copy the general update verbatim. Always provide context about the city’s membership in the region/country.  
 
-    
+
 - **`city_experience_updates`**:  
   - Include all updates related to specific experiences.  
   - Match by:  
@@ -321,8 +367,6 @@ Return a **JSON object** of the form:
   }
 }
 """
-
-
 
 INITIAL_PLAN_SYSTEM_INSTRUCTIONS = """
 You are a travel itinerary optimizer. Given a set of inputs, produce an optimized travel sequence minimizing long-haul flights and backtracking. 
@@ -422,8 +466,6 @@ This section should provide details about each international or intercontinental
 This section should provide details returning to origin starting location
 """
 
-
-
 PARSE_INITIAL_HIGH_LEVEL_ITINERARY_SYSTEM_INSTRUCTIONS = """
 You are a structured itinerary parser.
 
@@ -486,7 +528,7 @@ The itinerary description represents a journey across one or more countries and 
                 "total_days": "",
                 "start_date": "",
                 "end_date": "",
-                
+
                 "regions": {
                     "region_id": {
                         "total_days": "",
@@ -730,7 +772,7 @@ The itinerary description represents a journey across one or more countries and 
         - "justification": Justification & Reason behind the movement (border crossing, cheap transit, logical next stop, etc.)
     ** "steps": The travel steps grouped by continuity, geographic logic, or proximity in time.
 
-    
+
 6. Each step in steps must include:
 - "step_number": Global, continuous across all segments.
 - "from_city": Full format "City, Region/Province, Country". The origin city of this travel step.
@@ -802,8 +844,6 @@ If the user returns home, define it under "final_leg_home_segment":
 
 """
 
-
-
 INTER_DESTINATION_ITINERARY_SYSTEM_INSTRUCTIONS = """
 You are an intelligent travel assistant tasked with integrating a new destination into an existing multi-day itinerary.
 
@@ -870,8 +910,6 @@ Structre of the existing multi-day itinerary where your response is gonna get in
 Your response must be a clean, valid Python dict ready for programmatic insertion into the itinerary structure.
 """
 
-
-
 SINGLE_CITY_ITINERARY_SYSTEM_INSTRUCTIONS = """
 You are a travel itinerary planning AI that generates a detailed intra-city itinerary for one or more days in a single city.
 
@@ -924,7 +962,7 @@ You must return a valid JSON object using the following structure:
      - `time_bound = true`: activity tied to specific times (festivals, morning-only dolphin tours).  
      - `operation_hours`: opening/closing days/hours. Honor strictly.
 
-     
+
 2. **accommodation_context** (dict, optional)  
    - Traveler’s accommodation(s).  
    - Use as anchor for morning starts and night returns.
@@ -980,8 +1018,6 @@ You must return a valid JSON object using the following structure:
 
 
 """
-
-
 
 UPDATE_CITY_ITINERARY_SYSTEM_INSTRUCTIONS = """
 
@@ -1074,8 +1110,6 @@ Your edits and updates should feel seamless — enhancing the itinerary without 
 
 """
 
-
-
 UPDATE_HIGH_LEVEL_ITINERARY_SYSTEM_INSTRUCTIONS = """
 You are a travel itinerary planner assistant.
 
@@ -1148,7 +1182,7 @@ Update the **current itinerary** to incorporate the updates. Return the new itin
                 "total_days": "",
                 "start_date": "",
                 "end_date": "",
-                
+
                 "regions": {
                     "region_id": {
                         "total_days": "",
@@ -1331,7 +1365,7 @@ Update the **current itinerary** to incorporate the updates. Return the new itin
         - "justification": Justification & Reason behind the movement (border crossing, cheap transit, logical next stop, etc.)
     ** "steps": The travel steps grouped by continuity, geographic logic, or proximity in time.
 
-    
+
 6. Each step in steps must include:
 - "step_number": Global, continuous across all segments.
 - "from_city": Full format "City, Region/Province, Country". The origin city of this travel step.

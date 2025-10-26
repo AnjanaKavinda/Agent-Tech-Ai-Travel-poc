@@ -30,7 +30,8 @@ PLACES_FETCH_DETAILS = os.getenv("PLACES_FETCH_DETAILS", "true").lower() == "tru
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/4")
 
-DINING_LIMIT = int(os.getenv("DINING_LIMIT", "12"))
+# Force top-10/15
+DINING_LIMIT = int(os.getenv("DINING_LIMIT", "15"))
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "12"))
 RETRY_ATTEMPTS = int(os.getenv("RETRY_ATTEMPTS", "3"))
 RETRY_BACKOFF_SEC = float(os.getenv("RETRY_BACKOFF_SEC", "0.6"))
@@ -40,14 +41,24 @@ RETRY_BACKOFF_SEC = float(os.getenv("RETRY_BACKOFF_SEC", "0.6"))
 # ----------------------------
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("dining-service")
-app = FastAPI(title="dining-service", version="1.0.0", root_path=ROOT_PATH)
-
+app = FastAPI(title="dining-service", version="1.0.2", root_path=ROOT_PATH)
 
 # ----------------------------
 # Utilities
 # ----------------------------
 def _maps_url(place_id: str) -> str:
     return f"https://www.google.com/maps/place/?q=place_id:{place_id}"
+
+def _directions_url(place_id: Optional[str], lat: Optional[float], lng: Optional[float]) -> str:
+    """
+    Prefer destination_place_id to be resilient to address/coord changes.
+    Fall back to destination=lat,lng if no place_id is available.
+    """
+    if place_id:
+        return f"https://www.google.com/maps/dir/?api=1&destination_place_id={place_id}"
+    if lat is not None and lng is not None:
+        return f"https://www.google.com/maps/dir/?api=1&destination={lat},{lng}"
+    return ""
 
 def _weekday_text_to_openhours(weekday_text: List[str]) -> OpenHours:
     mapping = {"monday": "Monday", "tuesday": "Tuesday", "wednesday": "Wednesday", "thursday": "Thursday",
@@ -58,7 +69,6 @@ def _weekday_text_to_openhours(weekday_text: List[str]) -> OpenHours:
             day, hours = line.split(":", 1)
             out[day.strip()] = hours.strip()
     return OpenHours(**{mapping[k.lower()]: v for k, v in out.items() if k.lower() in mapping})
-
 
 # ----------------------------
 # Google Places v1 (refactored)
@@ -98,7 +108,7 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
         await asyncio.sleep(1.2)
 
     adapted = []
-    for p in out_places[:limit]:
+    for p in out_places[: max(limit, 25)]:  # fetch a little extra before ranking/dedupe
         disp = p.get("displayName") or {}
         loc = p.get("location") or {}
         adapted.append({
@@ -109,7 +119,6 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
             "types": p.get("types") or [],
         })
     return adapted
-
 
 async def _place_details(client: httpx.AsyncClient, place_id: str) -> Dict[str, Any]:
     if not place_id:
@@ -140,7 +149,6 @@ async def _place_details(client: httpx.AsyncClient, place_id: str) -> Dict[str, 
         "editorial_summary": {"overview": (data.get("editorialSummary") or {}).get("overview")},
     }
 
-
 # ----------------------------
 # Redis
 # ----------------------------
@@ -155,7 +163,6 @@ async def _get_redis() -> Optional[redis_async.Redis]:
         logger.info(f"Redis client ready: {REDIS_URL}")
     return _redis
 
-
 @app.on_event("shutdown")
 async def _shutdown():
     global _redis
@@ -165,14 +172,12 @@ async def _shutdown():
         finally:
             _redis = None
 
-
 # ----------------------------
 # Endpoints
 # ----------------------------
 @app.get("/health")
 async def health():
     return {"status": "ok"}
-
 
 @app.post("/suggest", response_model=RestaurantSearchResponse)
 async def suggest(req: RestaurantSearchRequest):
@@ -215,10 +220,12 @@ async def suggest(req: RestaurantSearchRequest):
                 except Exception:
                     pass
 
-            raw = await _text_search_city(client, seg.city, keyword, DINING_LIMIT * 2)
+            # Fetch raw candidates
+            raw = await _text_search_city(client, seg.city, keyword, DINING_LIMIT * 3)
 
+            # Optional details (address, phone, hours, etc.)
             details_map: Dict[str, Dict[str, Any]] = {}
-            if PLACES_FETCH_DETAILS:
+            if PLACES_FETCH_DETAILS and raw:
                 batch: List[str] = []
                 for i, r in enumerate(raw):
                     pid = r.get("place_id")
@@ -232,12 +239,14 @@ async def suggest(req: RestaurantSearchRequest):
                                 details_map[pid_] = det
                         batch = []
 
+            # Normalize + score
             items: List[Tuple[Dict[str, Any], float]] = []
             for r in raw:
                 loc = (r.get("geometry") or {}).get("location") or {}
                 lat, lng = loc.get("lat"), loc.get("lng")
                 if lat is None or lng is None:
                     continue
+
                 det = details_map.get(r.get("place_id"), {}) if PLACES_FETCH_DETAILS else {}
                 addr = det.get("formatted_address") or r.get("formatted_address") or r.get("vicinity") or ""
                 phone = det.get("international_phone_number")
@@ -245,9 +254,9 @@ async def suggest(req: RestaurantSearchRequest):
                 weekday_text = (det.get("opening_hours") or {}).get("weekday_text") or []
                 open_hours = _weekday_text_to_openhours(weekday_text) if weekday_text else None
                 rating = float(r.get("rating") or 0.0)
-                price_level = r.get("price_level")
-                price = "$" * int(price_level) if isinstance(price_level, int) and price_level > 0 else "$$"
                 types = r.get("types") or []
+                price = "$$"  # Places v1 textSearch doesn’t provide price_level; default mid-range
+                pid = r.get("place_id") or ""
 
                 norm = {
                     "name": r.get("name", ""),
@@ -259,30 +268,44 @@ async def suggest(req: RestaurantSearchRequest):
                     "location_longitude": lng,
                     "phone_number": phone,
                     "business_url": website,
-                    "Maps_url": _maps_url(r.get("place_id", "")),
+                    "Maps_url": _maps_url(pid),
+                    "directions_url": _directions_url(pid, lat, lng),   # <-- NEW
                     "open_hours": open_hours.model_dump() if open_hours else None,
                     "description": (det.get("editorial_summary") or {}).get("overview"),
                     "details": None,
                 }
-                items.append((norm, 0.0))
+                items.append((norm, rating))
 
-            items.sort(key=lambda x: -x[0]["rating"])
+            # ---- Rank (by rating desc, name tiebreaker), dedupe, TOP-N hard clamp ----
+            items.sort(key=lambda x: (-x[0]["rating"], x[0]["name"] or ""))
 
-            b_list, l_list, d_list = [], [], []
+            seen = set()
+            top_norm: List[Dict[str, Any]] = []
             for norm, _ in items:
-                rd = RestaurantDetails(**norm)
-                if len(b_list) < DINING_LIMIT:
-                    b_list.append(rd)
-                if len(l_list) < DINING_LIMIT:
-                    l_list.append(rd)
-                if len(d_list) < DINING_LIMIT:
-                    d_list.append(rd)
-                if len(b_list) >= DINING_LIMIT and len(l_list) >= DINING_LIMIT and len(d_list) >= DINING_LIMIT:
+                # dedupe by Maps_url; fall back to name+coords
+                key = norm.get("Maps_url") or (norm.get("name"), norm.get("location_latitude"),
+                                               norm.get("location_longitude"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                top_norm.append(norm)
+                if len(top_norm) == DINING_LIMIT:  # ← ensures ONLY 15 are kept
                     break
 
-            city_result = CityRestaurantResult(city=seg.city, recommendations=MealRecommendations(
-                breakfast=b_list, lunch=l_list, dinner=d_list
-            ))
+            # final guard (not strictly necessary since we break at 15)
+            top_norm = top_norm[:DINING_LIMIT]
+
+            # Use the same top 15 for breakfast/lunch/dinner buckets
+            b_list = [RestaurantDetails(**n) for n in top_norm]
+            l_list = [RestaurantDetails(**n) for n in top_norm]
+            d_list = [RestaurantDetails(**n) for n in top_norm]
+
+            city_result = CityRestaurantResult(
+                city=seg.city,
+                recommendations=MealRecommendations(
+                    breakfast=b_list, lunch=l_list, dinner=d_list
+                )
+            )
 
             if rc and cache_key:
                 try:
@@ -293,7 +316,6 @@ async def suggest(req: RestaurantSearchRequest):
             out.append(city_result)
 
     return RestaurantSearchResponse(restaurants=out)
-
 
 if __name__ == "__main__":
     import uvicorn
