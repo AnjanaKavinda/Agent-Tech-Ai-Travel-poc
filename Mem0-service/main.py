@@ -1,17 +1,13 @@
 from fastapi import FastAPI, HTTPException
-
-
 from memory import add_to_memory, search_memory
 from schemas import *
-
-
 from dotenv import load_dotenv
 import os
+from mem0 import AsyncMemory, Memory
 
 # Load environment variables from .env file
 load_dotenv()
 
-from mem0 import AsyncMemory, Memory
 
 mem0_gemini = os.getenv('mem0_gemini')
 
