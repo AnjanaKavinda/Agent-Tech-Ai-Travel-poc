@@ -354,7 +354,7 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
     }
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(f"{BASE_URL}/plan_experiences", json=payload) as response:
+        async with session.post(f"{BASE_URL}/plan_experience", json=payload) as response:
             response.raise_for_status()
             return await response.json()
 

@@ -309,6 +309,7 @@ async def search(req: SearchRequest) -> SearchResponse:
 
     items = normalize_items(raw or [])
     cache_set(ck, [x.model_dump() for x in items])
+    print('================print sightseeing service search response==================',items)
     return SearchResponse(items=items)
 
 if __name__ == "__main__":

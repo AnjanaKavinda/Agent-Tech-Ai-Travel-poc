@@ -1,5 +1,4 @@
 # chat-service/db/__init__.py
-from .base import Base            # declarative_base()
-from .models import engine, SessionLocal, get_session  # async engine + session
+from .session import get_session, ensure_schema, ping_db
 
-__all__ = ["Base", "engine", "SessionLocal", "get_session"]
+__all__ = ["get_session", "ensure_schema", "ping_db"]

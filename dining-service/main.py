@@ -220,10 +220,8 @@ async def suggest(req: RestaurantSearchRequest):
                 except Exception:
                     pass
 
-            # Fetch raw candidates
             raw = await _text_search_city(client, seg.city, keyword, DINING_LIMIT * 3)
 
-            # Optional details (address, phone, hours, etc.)
             details_map: Dict[str, Dict[str, Any]] = {}
             if PLACES_FETCH_DETAILS and raw:
                 batch: List[str] = []
@@ -239,7 +237,6 @@ async def suggest(req: RestaurantSearchRequest):
                                 details_map[pid_] = det
                         batch = []
 
-            # Normalize + score
             items: List[Tuple[Dict[str, Any], float]] = []
             for r in raw:
                 loc = (r.get("geometry") or {}).get("location") or {}
@@ -255,7 +252,7 @@ async def suggest(req: RestaurantSearchRequest):
                 open_hours = _weekday_text_to_openhours(weekday_text) if weekday_text else None
                 rating = float(r.get("rating") or 0.0)
                 types = r.get("types") or []
-                price = "$$"  # Places v1 textSearch doesn’t provide price_level; default mid-range
+                price = "$$"
                 pid = r.get("place_id") or ""
 
                 norm = {
@@ -269,33 +266,28 @@ async def suggest(req: RestaurantSearchRequest):
                     "phone_number": phone,
                     "business_url": website,
                     "Maps_url": _maps_url(pid),
-                    "directions_url": _directions_url(pid, lat, lng),   # <-- NEW
+                    "directions_url": _directions_url(pid, lat, lng),
                     "open_hours": open_hours.model_dump() if open_hours else None,
                     "description": (det.get("editorial_summary") or {}).get("overview"),
                     "details": None,
                 }
                 items.append((norm, rating))
 
-            # ---- Rank (by rating desc, name tiebreaker), dedupe, TOP-N hard clamp ----
             items.sort(key=lambda x: (-x[0]["rating"], x[0]["name"] or ""))
-
             seen = set()
             top_norm: List[Dict[str, Any]] = []
             for norm, _ in items:
-                # dedupe by Maps_url; fall back to name+coords
                 key = norm.get("Maps_url") or (norm.get("name"), norm.get("location_latitude"),
                                                norm.get("location_longitude"))
                 if key in seen:
                     continue
                 seen.add(key)
                 top_norm.append(norm)
-                if len(top_norm) == DINING_LIMIT:  # ← ensures ONLY 15 are kept
+                if len(top_norm) == DINING_LIMIT:
                     break
 
-            # final guard (not strictly necessary since we break at 15)
             top_norm = top_norm[:DINING_LIMIT]
 
-            # Use the same top 15 for breakfast/lunch/dinner buckets
             b_list = [RestaurantDetails(**n) for n in top_norm]
             l_list = [RestaurantDetails(**n) for n in top_norm]
             d_list = [RestaurantDetails(**n) for n in top_norm]
@@ -315,7 +307,12 @@ async def suggest(req: RestaurantSearchRequest):
 
             out.append(city_result)
 
-    return RestaurantSearchResponse(restaurants=out)
+    # ✅ Print the response before returning
+    response = RestaurantSearchResponse(restaurants=out)
+    print('================ Dining service search response ================')
+    print(response.model_dump_json(indent=2))  # Pretty print as JSON
+
+    return response
 
 if __name__ == "__main__":
     import uvicorn
