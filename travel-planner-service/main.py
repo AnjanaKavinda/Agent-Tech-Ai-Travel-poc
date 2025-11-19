@@ -720,6 +720,7 @@ async def plan_experience(
         }
 
         try:
+            print(transport_payload,"what is call payload-----------------")
             transport_resp = await transport_cli.post_json("/plan_from_candidates", transport_payload, timeout=120.0)
             logger.info("transport response ok", extra=_ctx(city=city))
         except HTTPException as e:
@@ -815,13 +816,16 @@ async def plan_experience(
         }
 
         try:
+            print(transport_payload, "what is call payload-----------------")
             transport_resp = await transport_cli.post_json("/plan_from_candidates", transport_payload, timeout=120.0)
+            print(transport_resp,"day wise response-----------------")
             logger.info("transport segment ok", extra=_ctx(city=city))
         except Exception as e:
             logger.warning("transport segment error", extra=_ctx(city=city, error=str(e)))
             continue
 
         items = _map_transport_to_itinerary(transport_resp or {}, city)
+        print(items,"itinerary items-----------------")
 
         # Rebase day numbers so next city starts after the previous
         if day_offset:
@@ -857,8 +861,6 @@ async def plan_experience(
 # Legacy endpoints (unchanged signatures) to keep your FE working
 # ==============================================================================
 from models import (
-    SuggestExperienceRequest, SuggestExperienceResponse,
-    PlanExperienceRequest, PlanExperienceResponse,
     ManageDayWiseItineraryRequest, ManageDayWiseItineraryResponse,
     GetUpdatedStateResponse, GetUpdatedStateRequest,
 )

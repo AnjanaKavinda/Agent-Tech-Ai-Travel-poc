@@ -37,6 +37,7 @@ from utilities import (
     run_all_update_funcs,
     update_ideal_num_of_days,
     generate_single_city_itinerary_via_llm,
+    enrich_itinerary_with_closest_restaurants,
 )
 
 # ------------------------------------------------------------------------------
@@ -131,6 +132,7 @@ def _experiences_from_candidates(
     """
     Build the nested structure (countries → regions → cities → experiences).
     Always set a city centroid and backfill missing exp coordinates with it.
+    Additionally: preserve `images` from candidate items when present.
     """
     items: List[Dict[str, Any]] = []
 
@@ -171,8 +173,8 @@ def _experiences_from_candidates(
 
         coords = _norm_coords(it.get("coordinates") or it.get("location"))
         if not coords:
-            lat = it.get("lat") or it.get("latitude")
-            lng = it.get("lng") or it.get("lon") or it.get("longitude")
+            lat = it.get("location_latitude") or it.get("lat") or it.get("latitude")
+            lng = it.get("location_longitude") or it.get("lng") or it.get("lon") or it.get("longitude")
             if lat is not None and lng is not None:
                 coords = _norm_coords([lat, lng])
 
@@ -184,12 +186,41 @@ def _experiences_from_candidates(
         if coords:
             city_entry["_pts"].append(coords)
 
-        exp_id = it.get("id") or it.get("experience_id") or it.get("code") or f"exp_{len(city_entry['experiences'])+1}"
+        # ---- experience fields ----
+        exp_id = (
+            it.get("id")
+            or it.get("experience_id")
+            or it.get("code")
+            or f"exp_{len(city_entry['experiences'])+1}"
+        )
         exp_name = it.get("name") or it.get("title") or "Experience"
-        desc = it.get("description") or it.get("summary") or (it.get("meta", {}) or {}).get("raw", {}).get("description") or ""
-        ops = it.get("operation_hours") or it.get("hours") or (it.get("meta", {}) or {}).get("raw", {}).get("open_hours") or "N/A"
+        desc = (
+            it.get("description")
+            or it.get("summary")
+            or (it.get("meta", {}) or {}).get("raw", {}).get("description")
+            or ""
+        )
+        ops = (
+            it.get("operation_hours")
+            or it.get("opening_hours")
+            or it.get("hours")
+            or (it.get("meta", {}) or {}).get("raw", {}).get("open_hours")
+            or "N/A"
+        )
         time_bound = bool(it.get("time_bound", False))
         fixed_location = bool(it.get("fixed_location", True))
+
+        #  NEW: images list (if provided)
+        raw_imgs = (
+            it.get("images")
+            or it.get("image_urls")
+            or (it.get("meta", {}) or {}).get("images")
+        )
+        images: List[str] = []
+        if isinstance(raw_imgs, list):
+            images = [str(u) for u in raw_imgs if isinstance(u, str)]
+        elif isinstance(raw_imgs, str):
+            images = [raw_imgs]
 
         city_entry["experiences"].append({
             "id": exp_id,
@@ -198,13 +229,15 @@ def _experiences_from_candidates(
             "operation_hours": ops,
             "time_bound": time_bound,
             "fixed_location": fixed_location,
-            "coordinates": coords,  # may be empty; backfilled below
+            "coordinates": coords,
+            "images": images,
         })
 
     for it in items:
         if isinstance(it, dict):
             _push(it)
 
+    # Set city centroid and backfill missing exp coords with it
     for c in city_buckets.values():
         c["coordinates"] = _avg_coord(c["_pts"])
         centroid = c["coordinates"] if c["coordinates"] else [0.0, 0.0]
@@ -554,8 +587,20 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             user_state["city_days"] = new_city_days
             user_state["exp_object"] = new_experiences_data
 
+        # mark not first time anymore
         user_state["firsttime"] = False
         _global_user_states[user_id] = user_state
+
+        #  NEW: enrich each day with closest_restaurants from dining-service
+        dining_service_base_url = os.getenv("DINING_SERVICE_URL")
+        if dining_service_base_url:
+            try:
+                final_itinerary = await enrich_itinerary_with_closest_restaurants(
+                    final_itinerary,
+                    dining_service_base_url,
+                )
+            except Exception as e:
+                logger.exception("failed to enrich itinerary with closest_restaurants: %s", e)
 
         logger.info(
             "itinerary built: user=%s days=%s",
@@ -580,6 +625,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
     summary="Comprehensive plan (route-optimized) from travel-planner candidates payload",
 )
 async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
+    print(req,"print req body-------------")
     origin = req.origin or (req.prefs or {}).get("origin") or req.city
     if not origin:
         raise HTTPException(status_code=422, detail="origin (starting_location) is required")
@@ -590,6 +636,7 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
 
     # Compute requested total days (robust to dict OR Pydantic object; fallback to prefs)
     requested_total_days = _compute_requested_total_days(req)
+    print(requested_total_days,"requested_total_days-------------")
     logger.info("requested_total_days=%s (type=%s)", requested_total_days, type(requested_total_days).__name__)
 
     # Capture start/end as strings for considerations/logging (robust to dict or object)

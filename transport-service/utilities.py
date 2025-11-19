@@ -93,8 +93,8 @@ async def run_all_initial_funcs(
 ):
     """
     Executes three third-party API functions concurrently when their respective
-    conditions are met. By running all eligible functions in parallel, overall
-    runtime is minimized compared to sequential execution.
+    conditions are met. By running all eligible functions in parallel,
+    overall runtime is minimized compared to sequential execution.
     """
     tasks = {}
     high_level_itinerary = None
@@ -816,7 +816,12 @@ async def update_ideal_num_of_days(last_city_days, route_optz_reslt, new_experie
                                                      transport_data, time_allocations,
                                                      city_updates)
 
-    new_city_days, update_needs_cities = sync_city_data(last_city_days.copy(), new_city_days or {})
+    # Safely handle the case where last_city_days is None
+    safe_last_city_days = (last_city_days or {}).copy()
+    safe_new_city_days = new_city_days or {}
+
+    new_city_days, update_needs_cities = sync_city_data(safe_last_city_days, safe_new_city_days)
+
     return new_city_days, update_needs_cities
 
 
@@ -928,7 +933,9 @@ def build_city_metadata(experiences_data, travel_durations):
                         "name": exp.get("name", "N/A"),
                         "operation_hours": exp.get("operation_hours", "N/A"),
                         "time_bound": exp.get("time_bound", False),
-                        "fixed_location": exp.get("fixed_location", True)
+                        "fixed_location": exp.get("fixed_location", True),
+                        #  keep images if present
+                        "images": exp.get("images", []),
                     })
 
                 result[city_id] = {
@@ -1116,7 +1123,9 @@ def build_city_context(experiences_data, hypothetical_ideal_routes):
                         "description": exp.get("description", "N/A"),
                         "time_bound": exp.get("time_bound", False),
                         "fixed_location": exp.get("fixed_location", True),
-                        "coordinates": exp.get("coordinates", city_coordinates)
+                        "coordinates": exp.get("coordinates", city_coordinates),
+                        #  NEW: images list is preserved for each experience
+                        "images": exp.get("images", []),
                     })
 
                 ideal_route = hypothetical_ideal_routes.get(city_id, [])
@@ -1437,3 +1446,79 @@ def remove_id_keys(itinerary_dict):
                     block.pop('region_id', None)
                     block.pop('city_id', None)
     return itinerary_dict
+
+
+# -----------------------------
+# Dining helper
+# -----------------------------
+async def enrich_itinerary_with_closest_restaurants(
+    day_wise: Dict[str, Any],
+    dining_service_base_url: str,
+) -> Dict[str, Any]:
+    """
+    For each day in the day-wise itinerary, attach a `closest_restaurants` list.
+
+    - Uses `city_id` from blocks (added earlier by add_location_ids_to_blocks).
+    - Calls the dining service once per city_id and reuses the result across days.
+    - Does not modify any other existing keys/structure.
+    """
+    if not day_wise or not dining_service_base_url:
+        return day_wise
+
+    dining_service_base_url = dining_service_base_url.rstrip("/")
+
+    # 1) Collect unique city_ids across all days
+    city_ids: set[str] = set()
+    for day_data in day_wise.values():
+        for block in day_data.get("blocks", []):
+            cid = block.get("city_id")
+            if cid:
+                city_ids.add(cid)
+
+    if not city_ids:
+        # No city context → still add empty closest_restaurants per day for consistency
+        for day_key, day_data in day_wise.items():
+            day_data.setdefault("closest_restaurants", [])
+        return day_wise
+
+    # 2) Call dining-service once per city
+    city_to_restaurants: Dict[str, List[Dict[str, Any]]] = {}
+
+    async with aiohttp.ClientSession() as session:
+        tasks = []
+
+        async def fetch_for_city(cid: str):
+            # Adjust this path/query according to your dining-service API contract.
+            url = f"{dining_service_base_url}/restaurants/nearby"
+            try:
+                async with session.get(url, params={"city_id": cid}) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        # Expecting a list like your example payload
+                        city_to_restaurants[cid] = data or []
+                    else:
+                        city_to_restaurants[cid] = []
+            except Exception:
+                city_to_restaurants[cid] = []
+
+        for cid in city_ids:
+            tasks.append(fetch_for_city(cid))
+
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    # 3) Attach closest_restaurants to each day (based on first city_id found in its blocks)
+    for day_key, day_data in day_wise.items():
+        day_city_id = None
+        for block in day_data.get("blocks", []):
+            cid = block.get("city_id")
+            if cid:
+                day_city_id = cid
+                break
+
+        if day_city_id:
+            day_data["closest_restaurants"] = city_to_restaurants.get(day_city_id, [])
+        else:
+            day_data.setdefault("closest_restaurants", [])
+
+    return day_wise
