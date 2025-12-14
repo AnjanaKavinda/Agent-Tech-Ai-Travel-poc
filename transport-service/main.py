@@ -1,5 +1,3 @@
-# transport-service/main.py
-
 from __future__ import annotations
 import os
 import asyncio
@@ -10,13 +8,13 @@ from datetime import datetime, date
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 # Schemas
 from utilit_system_instructions_schemas import (
     TravelPlanRequest,
     TravelPlanResponse,
     CandidatePlanRequest,
-    CandidatePlanResponse,
 )
 
 # Utilities (reuse your existing helpers)
@@ -36,7 +34,6 @@ from utilities import (
     get_cities_data_for_updates,
     run_all_update_funcs,
     update_ideal_num_of_days,
-    generate_single_city_itinerary_via_llm,
 )
 
 # ------------------------------------------------------------------------------
@@ -44,27 +41,57 @@ from utilities import (
 # ------------------------------------------------------------------------------
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
-    level=LOG_LEVEL,
-    format="%(asctime)s %(levelname)s transport %(message)s"
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s transport %(message)s",
 )
 logger = logging.getLogger("transport-service")
+
+def _ctx(**kw) -> Dict[str, Any]:
+    return {k: v for k, v in kw.items() if v is not None}
 
 # ------------------------------------------------------------------------------
 # FastAPI app
 # ------------------------------------------------------------------------------
 app = FastAPI(title="transport-service", version="v2-candidates-comprehensive")
 
+# CORS (safe defaults for local/dev)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv("CORS_ALLOW_ORIGINS", "*").split(","),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ------------------------------------------------------------------------------
+# Request ID / Correlation ID middleware (for stitched logs)
+# ------------------------------------------------------------------------------
+@app.middleware("http")
+async def add_request_ids(request: Request, call_next):
+    rid = request.headers.get("X-Request-ID") or request.headers.get("X-Request-Id")
+    cid = request.headers.get("X-Correlation-ID") or request.headers.get("X-Correlation-Id")
+    try:
+        response = await call_next(request)
+    except Exception as e:
+        logger.exception("unhandled in middleware", extra=_ctx(endpoint=str(request.url), rid=rid, cid=cid, err=str(e)))
+        raise
+    # add ids back for downstream hops
+    if rid:
+        response.headers["X-Request-ID"] = rid
+    if cid:
+        response.headers["X-Correlation-ID"] = cid
+    return response
+
 # ------------------------------------------------------------------------------
 # Error handlers (centralized, with consistent JSON payloads)
 # ------------------------------------------------------------------------------
 @app.exception_handler(HTTPException)
-async def http_exc_handler(_: Request, exc: HTTPException):
-    logger.warning("HTTPException %s: %s", exc.status_code, exc.detail)
+async def http_exc_handler(req: Request, exc: HTTPException):
+    logger.warning("HTTPException %s: %s", exc.status_code, exc.detail, extra=_ctx(path=req.url.path))
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 @app.exception_handler(Exception)
-async def unhandled_exc_handler(_: Request, exc: Exception):
-    logger.exception("Unhandled error: %s", exc)
+async def unhandled_exc_handler(req: Request, exc: Exception):
+    logger.exception("Unhandled error", extra=_ctx(path=req.url.path, err=str(exc)))
     return JSONResponse(status_code=500, content={"detail": "internal_error"})
 
 # ------------------------------------------------------------------------------
@@ -131,6 +158,7 @@ def _experiences_from_candidates(
     """
     Build the nested structure (countries → regions → cities → experiences).
     Always set a city centroid and backfill missing exp coordinates with it.
+    Supports any of: items | sights | sightseeing | dining | by_day | grouped.
     """
     items: List[Dict[str, Any]] = []
 
@@ -240,7 +268,7 @@ def _fallback_city_order(experiences_data: List[Dict[str, Any]]) -> List[str]:
 
 def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: str = "City") -> Dict[str, Any]:
     """
-    If the LLM produced fewer than requested days, append simple leisure days so
+    If the LLM produced fewer than requested days, append flexible days so
     the consumer always receives exactly `total_days`.
     """
     try:
@@ -252,7 +280,7 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
                 day_id = f"day_{d}"
                 day_wise[key] = {
                     "day_id": day_id,
-                    "title": "Leisure / Flex Day",
+                    "title": f"Leisure / Flex Day in {city_label}",
                     "description": "Flexible time for rest or optional activities.",
                     "blocks": [{
                         "block_id": f"{day_id}_block_1",
@@ -284,8 +312,7 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
                         "country_id": "country_01",
                         "region_id": "region_01",
                         "city_id": "city_01",
-                    }]
-                }
+                    }]}
     except Exception as e:
         logger.exception("failed to pad itinerary days: %s", e)
     return day_wise
@@ -297,13 +324,15 @@ def _to_date(x) -> date | None:
     if isinstance(x, date):
         return x
     if isinstance(x, str) and x.strip():
+        for fmt in ("%Y-%m-%d",):
+            try:
+                return datetime.strptime(x.strip(), fmt).date()
+            except Exception:
+                pass
         try:
             return datetime.fromisoformat(x.strip()).date()
         except Exception:
-            try:
-                return datetime.strptime(x.strip(), "%Y-%m-%d").date()
-            except Exception:
-                return None
+            return None
     return None
 
 def _compute_requested_total_days(req) -> int | None:
@@ -315,12 +344,10 @@ def _compute_requested_total_days(req) -> int | None:
     sd = ed = None
 
     if dr:
-        # dict-like
         if isinstance(dr, dict):
             sd = _to_date(dr.get("start_date"))
             ed = _to_date(dr.get("end_date"))
         else:
-            # Pydantic model or any object with attrs
             try:
                 sd = _to_date(getattr(dr, "start_date", None))
                 ed = _to_date(getattr(dr, "end_date", None))
@@ -332,17 +359,14 @@ def _compute_requested_total_days(req) -> int | None:
         if days > 0:
             logger.info("computed requested_total_days from date_range: %s (start=%s end=%s)", days, sd, ed)
             return days
-    else:
-        logger.info("date_range not usable for day count (type=%s value=%s)", type(dr).__name__, dr)
 
-    if isinstance(req.prefs, dict):
+    if isinstance(getattr(req, "prefs", None), dict):
         for k in ("trip_days", "total_days", "days"):
-            v = req.prefs.get(k)
             try:
-                v_int = int(v)
-                if v_int > 0:
-                    logger.info("computed requested_total_days from prefs.%s: %s", k, v_int)
-                    return v_int
+                v = int(req.prefs.get(k))
+                if v > 0:
+                    logger.info("computed requested_total_days from prefs.%s: %s", k, v)
+                    return v
             except Exception:
                 pass
 
@@ -369,8 +393,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             remove_experiences_by_city = request.remove_experiences_by_city
             considerations = request.considerations
 
-            logger.info("initial run: user=%s, experiences_countries=%s",
-                        user_id, len(experiences_data or []))
+            logger.info("initial run", extra=_ctx(user=user_id, countries=len(experiences_data or [])))
 
             location_hierarchy = extract_hierarchy(experiences_data)
             id_map = build_location_ids_hierarchy(experiences_data)
@@ -396,7 +419,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             )
 
             if not high_level_itinerary:
-                logger.error("LLM failed to produce high-level itinerary (user=%s)", user_id)
+                logger.error("LLM failed to produce high-level itinerary", extra=_ctx(user=user_id))
                 raise HTTPException(
                     status_code=502,
                     detail="downstream_error: could not generate high-level itinerary"
@@ -464,7 +487,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             new_experiences_by_city = request.new_experiences_by_city
             remove_experiences_by_city = request.remove_experiences_by_city
 
-            logger.info("update run: user=%s", user_id)
+            logger.info("update run", extra=_ctx(user=user_id))
 
             new_id_map = build_location_ids_hierarchy(new_experiences_data)
             new_location_hierarchy = extract_hierarchy(new_experiences_data)
@@ -496,7 +519,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             )
 
             if not new_high_level_itinerary:
-                logger.error("LLM failed to update high-level itinerary (user=%s)", user_id)
+                logger.error("LLM failed to update high-level itinerary", extra=_ctx(user=user_id))
                 raise HTTPException(
                     status_code=502,
                     detail="downstream_error: could not update high-level itinerary"
@@ -557,10 +580,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
         user_state["firsttime"] = False
         _global_user_states[user_id] = user_state
 
-        logger.info(
-            "itinerary built: user=%s days=%s",
-            user_id, len(final_itinerary or {})
-        )
+        logger.info("itinerary built", extra=_ctx(user=user_id, days=len(final_itinerary or {})))
 
         return TravelPlanResponse(
             user_id=user_id,
@@ -590,7 +610,7 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
 
     # Compute requested total days (robust to dict OR Pydantic object; fallback to prefs)
     requested_total_days = _compute_requested_total_days(req)
-    logger.info("requested_total_days=%s (type=%s)", requested_total_days, type(requested_total_days).__name__)
+    logger.info("requested_total_days=%s", requested_total_days, extra=_ctx(user=req.user_id, city=req.city))
 
     # Capture start/end as strings for considerations/logging (robust to dict or object)
     dr = getattr(req, "date_range", None)
@@ -642,21 +662,17 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
     )
 
     logger.info(
-        "plan_from_candidates: user=%s city=%s requested_days=%s start=%s end=%s",
-        req.user_id, req.city, requested_total_days, start_date_str, end_date_str
+        "plan_from_candidates",
+        extra=_ctx(user=req.user_id, city=req.city, start=start_date_str, end=end_date_str)
     )
 
     resp = await _manage_day_wise_itinerary_core(travel_req)
 
     # Hard guard: if LLM allocated fewer days, pad to total days
     if requested_total_days:
-        # resp.raw_day_wise is mapping: "Day 1" → {...}
         padded = _pad_to_total_days(dict(resp.raw_day_wise or {}), requested_total_days, req.city or "City")
         resp.raw_day_wise = padded
-        logger.info(
-            "post-pad: user=%s final_days=%s (requested=%s)",
-            req.user_id, len(resp.raw_day_wise or {}), requested_total_days
-        )
+        logger.info("post-pad", extra=_ctx(user=req.user_id, final_days=len(resp.raw_day_wise or {})))
 
     return resp
 
@@ -669,11 +685,11 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
     summary="Retrieve Comprehensive Day-wise Itinerary Travel Plan",
 )
 async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
-    logger.info("manage_day_wise_itinerary: user=%s", request.user_id)
+    logger.info("manage_day_wise_itinerary", extra=_ctx(user=request.user_id))
     return await _manage_day_wise_itinerary_core(request)
 
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8007"))
-    logger.info("starting transport-service on 0.0.0.0:%s", port)
+    logger.info("starting transport-service", extra=_ctx(port=port))
     uvicorn.run(app, host="0.0.0.0", port=port)

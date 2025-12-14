@@ -1,3 +1,4 @@
+# travel-planner-service/main.py
 from __future__ import annotations
 import os, asyncio, json, time, logging
 from contextlib import asynccontextmanager
@@ -10,15 +11,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 from redis import asyncio as redis_async
 
-# ---- DB layer (new version) --------------------------------------------------
+# ---- DB layer ---------------------------------------------------------------
 from db.session import get_session, ping_db, ensure_schema
 from repo import insert_itinerary, bulk_insert_items
 
-# ---- LLM client (new version) -----------------------------------------------
-# kept (not used now) to avoid breaking imports
-from llm.gemini_client import GeminiClient
+# ---- LLM client (kept to avoid breaking imports) ----------------------------
+from llm.gemini_client import GeminiClient  # noqa: F401
 
-# ---- Old state utils (DO NOT REMOVE) -----------------------------------------
+# ---- Old state utils (DO NOT REMOVE) ----------------------------------------
 from utils import (
     call_microservice,
     save_user_state,
@@ -37,9 +37,9 @@ from utils import (
     coords_of,
 )
 
-# ==============================================================================
+# =============================================================================
 # Logging
-# ==============================================================================
+# =============================================================================
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -52,23 +52,28 @@ def _ctx(extra: Dict[str, Any] | None = None, **kwargs) -> Dict[str, Any]:
     d.update({k: v for k, v in kwargs.items() if v is not None})
     return d
 
-# ==============================================================================
+# =============================================================================
 # Feature flags / env
-# ==============================================================================
+# =============================================================================
 USE_LLM = os.getenv("PLANNER_USE_LLM", "0").lower() in {"1", "true", "yes", "on"}
 RESULT_LIMIT          = int(os.getenv("RESULT_LIMIT", "12"))
 MAX_PARALLEL_CALLS    = int(os.getenv("MAX_PARALLEL_CALLS", "4"))
 PER_CALL_TIMEOUT_SECS = float(os.getenv("PER_CALL_TIMEOUT_SECS", "10.0"))
 SERVICE_TOKEN         = os.getenv("SERVICE_TOKEN", "internal")
 
-# ---- Service URLs ------------------------------------------------------------
+# Dedicated knobs for Dining (the long pole)
+DINING_TIMEOUT_SECS = float(os.getenv("DINING_TIMEOUT_SECS", "45.0"))
+DINING_CONNECT_SECS = float(os.getenv("DINING_CONNECT_SECS", "5.0"))
+DINING_RETRIES      = int(os.getenv("DINING_RETRIES", "1"))
+
+# ---- Service URLs -----------------------------------------------------------
 SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://localhost:8004/sightseeing")
 DINING_URL      = os.getenv("DINING_URL", "http://localhost:8003/dining")
 TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://localhost:8007")  # transport-services
 
-# ==============================================================================
-# HTTP client with retries (fixed timeout handling + logs)
-# ==============================================================================
+# =============================================================================
+# HTTP client with retries
+# =============================================================================
 class ServiceClient:
     def __init__(self, base_url: str, default_headers: Optional[Dict[str, str]] = None):
         self.base_url = base_url.rstrip("/")
@@ -78,7 +83,6 @@ class ServiceClient:
     def _mk_timeout(self, t: Union[float, httpx.Timeout, None]) -> httpx.Timeout:
         if isinstance(t, httpx.Timeout):
             return t
-        # Use longer default timeout for slow LLM or route-optimization endpoints
         return httpx.Timeout((t or 60.0), connect=10.0)
 
     async def post_json(
@@ -90,10 +94,6 @@ class ServiceClient:
         retries: int = 2,
         backoff: float = 0.4,
     ) -> Any:
-        """
-        Sends a JSON POST with retry and backoff logic.
-        timeout: float seconds OR httpx.Timeout; if None, defaults to 60s total.
-        """
         url = f"{self.base_url}{path}"
         headers = {**self.default_headers, **(extra_headers or {})}
         timeout_obj = self._mk_timeout(timeout)
@@ -108,20 +108,16 @@ class ServiceClient:
                     elapsed_ms = int((time.time() - t0) * 1000)
                     try:
                         r.raise_for_status()
-                        self._log.info(
-                            "POST ok",
-                            extra=_ctx(url=url, status=r.status_code, elapsed_ms=elapsed_ms)
-                        )
+                        self._log.info("POST ok", extra=_ctx(url=url, status=r.status_code, elapsed_ms=elapsed_ms))
                         return r.json()
                     except httpx.HTTPStatusError as e:
-                        # Do NOT retry on non-2xx; surface downstream error details immediately
                         try:
                             detail = e.response.json()
                         except Exception:
                             detail = e.response.text
                         self._log.warning(
                             "POST http_error",
-                            extra=_ctx(url=url, status=e.response.status_code, elapsed_ms=elapsed_ms, detail=str(detail))
+                            extra=_ctx(url=url, status=e.response.status_code, elapsed_ms=elapsed_ms, detail=str(detail)),
                         )
                         raise HTTPException(502, f"downstream_error:{e.response.status_code}:{detail}") from e
                 except httpx.HTTPStatusError:
@@ -132,14 +128,14 @@ class ServiceClient:
                     self._log.warning(
                         "POST exception (will retry if attempts remain)",
                         extra=_ctx(url=url, error_type=e.__class__.__name__, error=str(e),
-                                   attempt=attempt, retries=retries, elapsed_ms=elapsed_ms)
+                                   attempt=attempt, retries=retries, elapsed_ms=elapsed_ms),
                     )
                     if attempt < retries:
                         await asyncio.sleep(backoff * (2 ** attempt))
 
         self._log.error(
             "POST failed (exhausted retries)",
-            extra=_ctx(url=url, error_type=type(last_err).__name__, error=str(last_err))
+            extra=_ctx(url=url, error_type=type(last_err).__name__, error=str(last_err)),
         )
         raise HTTPException(502, f"downstream_error:{type(last_err).__name__}:{last_err}")
 
@@ -148,9 +144,9 @@ sight_cli     = ServiceClient(SIGHTSEEING_URL, HEADERS)
 dining_cli    = ServiceClient(DINING_URL, HEADERS)
 transport_cli = ServiceClient(TRANSPORT_URL, HEADERS)
 
-# ==============================================================================
-# Redis cache (new)
-# ==============================================================================
+# =============================================================================
+# Redis cache
+# =============================================================================
 REDIS_URL = os.getenv("REDIS_URL", "")
 _redis: Optional[redis_async.Redis] = None
 
@@ -185,24 +181,55 @@ async def cache_set(k: str, v: str, ttl: int = 600):
     except Exception as e:
         logger.warning("cache_set error", extra=_ctx(key=k, error=str(e)))
 
-# ==============================================================================
-# Schemas (new)
-# ==============================================================================
+# =============================================================================
+# Schemas
+# =============================================================================
+class Segment(BaseModel):
+    city: str
+    in_date: date
+    out_date: date
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> "Segment":
+        if self.out_date < self.in_date:
+            raise ValueError("segment.out_date must be on or after in_date")
+        return self
+
 class PlannerRequest(BaseModel):
+    """
+    You asked for:
+      - destinations (multi-city) => `segments[]`
+      - start dates -> per segment in_date
+      - depart_date (legacy single-city)
+      - pax
+      - budget (optional)
+      - prefs (optional)
+      - experience_queries (optional)
+    """
     user_id: str
     origin: Optional[str] = None
-    destination: str  # required
-    depart_date: date  # required (YYYY-MM-DD)
-    return_date: date  # required (YYYY-MM-DD)
+
+    # Legacy single-city (kept for back-compat)
+    destination: Optional[str] = None
+    depart_date: Optional[date] = None
+    return_date: Optional[date] = None
+
+    # New multi-city
+    segments: List[Segment] = Field(default_factory=list)
+
     pax: int = 1
     budget: Optional[float] = None
     prefs: Dict[str, Any] = Field(default_factory=dict)
     experience_queries: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_dates(self) -> "PlannerRequest":
-        if self.return_date < self.depart_date:
-            raise ValueError("return_date must be on or after depart_date")
+    def validate_any(self) -> "PlannerRequest":
+        # either segments[] OR legacy destination+dates
+        if not self.segments:
+            if not (self.destination and self.depart_date and self.return_date):
+                raise ValueError("Provide either segments[] or destination+depart_date+return_date")
+            if self.return_date < self.depart_date:
+                raise ValueError("return_date must be on or after depart_date")
         return self
 
 class ItineraryItem(BaseModel):
@@ -218,22 +245,20 @@ class PlannerResponse(BaseModel):
     itinerary: List[ItineraryItem] = Field(default_factory=list)
     errors: Dict[str, str] = Field(default_factory=dict)
 
-# ==============================================================================
+# =============================================================================
 # App + lifecycle
-# ==============================================================================
+# =============================================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # startup
     logger.info("planner startup")
     try:
         await ensure_schema()
         logger.info("db schema ensured")
-    except Exception as e:
+    except Exception:
         logger.error("planner ensure_schema error", exc_info=True)
 
-    yield  # <--- the app runs during this period
+    yield
 
-    # shutdown
     logger.info("planner shutdown")
     global _redis
     if _redis:
@@ -243,28 +268,18 @@ async def lifespan(app: FastAPI):
         finally:
             _redis = None
 
-app = FastAPI(title="travel-planner-service", version="1.2.2", lifespan=lifespan)
+app = FastAPI(title="travel-planner-service", version="1.3.1", lifespan=lifespan)
 
 # Global exception handlers
 @app.exception_handler(HTTPException)
 async def http_exception_handler(req: Request, exc: HTTPException):
-    logger.warning(
-        "HTTPException",
-        extra=_ctx(endpoint=req.url.path, status=exc.status_code, detail=str(exc.detail))
-    )
+    logger.warning("HTTPException", extra=_ctx(endpoint=req.url.path, status=exc.status_code, detail=str(exc.detail)))
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(req: Request, exc: Exception):
-    logger.error(
-        "Unhandled exception",
-        extra=_ctx(endpoint=req.url.path, error_type=exc.__class__.__name__, error=str(exc)),
-        exc_info=True,
-    )
-    return JSONResponse(
-        status_code=500,
-        content={"detail": f"internal_error:{exc.__class__.__name__}:{str(exc)}"}
-    )
+    logger.error("Unhandled exception", extra=_ctx(endpoint=req.url.path, error_type=exc.__class__.__name__, error=str(exc)), exc_info=True)
+    return JSONResponse(status_code=500, content={"detail": f"internal_error:{exc.__class__.__name__}:{str(exc)}"})
 
 @app.get("/health")
 async def health():
@@ -281,9 +296,9 @@ async def ready():
         raise HTTPException(503, "db_unavailable")
     return {"status": "ready"}
 
-# ==============================================================================
-# Normalizers
-# ==============================================================================
+# =============================================================================
+# Normalizers (helpers)
+# =============================================================================
 def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
     raw_list: List[Dict[str, Any]] = []
     if isinstance(raw, dict):
@@ -306,21 +321,17 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
     for r in raw_list:
         if not isinstance(r, dict):
             continue
-
         title = r.get("title") or r.get("name") or "Sight"
         lat = r.get("lat"); lng = r.get("lng")
         if (lat is None or lng is None) and isinstance(r.get("geometry"), dict):
             loc = (r["geometry"] or {}).get("location") or {}
             lat = loc.get("lat", lat); lng = loc.get("lng", lng)
-
         place_id = r.get("place_id") or r.get("id")
         rid = place_id or (title.strip().lower())
-
         src_tags = r.get("tags") or r.get("types") or []
         tags = [str(t).lower() for t in src_tags if t is not None]
         if "sightseeing" not in tags:
             tags.append("sightseeing")
-
         rating = _rating_from(r)
         dwell_min = None
         try:
@@ -328,9 +339,7 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
                 dwell_min = int(r["dwell_min"])
         except Exception:
             dwell_min = None
-
         score = float(r.get("score") or rating or 0.0)
-
         meta = compact_dict({
             "place_id": place_id,
             "map_url": r.get("map_url"),
@@ -338,7 +347,6 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
             "types_raw": r.get("types"),
             "raw": r,
         })
-
         items.append({
             "id": rid,
             "title": title,
@@ -351,7 +359,6 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
             "lng": lng,
             "meta": meta,
         })
-
     cleaned = dedupe_and_sort_by_rating(items)
     logger.info("normalize_sight_items", extra=_ctx(city=city, count=len(cleaned)))
     return cleaned
@@ -367,7 +374,6 @@ def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit:
                 maps_url = r.get("Maps_url")
                 place_id = extract_place_id_from_maps_url(maps_url)
                 rid = place_id or maps_url or title.strip().lower()
-
                 lat = r.get("location_latitude")
                 lng = r.get("location_longitude")
                 try:
@@ -375,13 +381,10 @@ def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit:
                 except Exception:
                     rating = None
                 price = r.get("price")
-
                 tags = ["dining", bucket]
                 if r.get("type"):
                     tags.extend([t.strip().lower() for t in str(r["type"]).split() if t.strip()])
-
                 score = float(rating or 0.0)
-
                 meta = compact_dict({
                     "bucket": bucket,
                     "type": r.get("type"),
@@ -397,7 +400,6 @@ def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit:
                     "description": r.get("description"),
                     "raw": r,
                 })
-
                 out.append({
                     "id": rid,
                     "title": title,
@@ -410,14 +412,13 @@ def _normalize_dining_items_from_suggest(resp: Dict[str, Any], city: str, limit:
                     "lng": lng,
                     "meta": meta,
                 })
-
     cleaned = dedupe_and_sort_by_rating(out)[:limit]
     logger.info("normalize_dining_items", extra=_ctx(city=city, count=len(cleaned)))
     return cleaned
 
-# ==============================================================================
-# Small helpers (fixed _gather to keep error type too + logs)
-# ==============================================================================
+# =============================================================================
+# Helpers
+# =============================================================================
 async def _gather(tasks: Dict[str, Awaitable[Any]]) -> Tuple[Dict[str, Any], Dict[str, str]]:
     res: Dict[str, Any] = {}
     errs: Dict[str, str] = {}
@@ -451,28 +452,117 @@ def _rank_fallback(items: List[Dict[str, Any]], prefs: Dict[str, Any] | None = N
     iz.sort(key=lambda x: (x.get("rank_score", 0.0), x.get("score", 0.0), x.get("title", "")), reverse=True)
     return iz
 
-def _build_dining_payload(city: str, req: 'PlannerRequest') -> Dict[str, Any]:
+def _build_dining_payload_for_segments(segments: List[Segment], prefs: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "locations": [{
-            "city": city,
-            "in_date": req.depart_date.isoformat(),
-            "out_date": req.return_date.isoformat(),
-        }],
+            "city": s.city,
+            "in_date": s.in_date.isoformat(),
+            "out_date": s.out_date.isoformat(),
+        } for s in segments],
         "user_preferences": {
-            "diet": req.prefs.get("diet") if isinstance(req.prefs.get("diet"), list) else None,
-            "cuisine": req.prefs.get("cuisine") if isinstance(req.prefs.get("cuisine"), list) else None,
-            "extra_preferences": req.prefs.get("extra_preferences") if isinstance(req.prefs.get("extra_preferences"), dict) else None
+            "diet": prefs.get("diet") if isinstance(prefs.get("diet"), list) else None,
+            "cuisine": prefs.get("cuisine") if isinstance(prefs.get("cuisine"), list) else None,
+            "extra_preferences": prefs.get("extra_preferences") if isinstance(prefs.get("extra_preferences"), dict) else None,
         }
     }
 
-def _build_transport_candidates(
-    city: str,
-    start_date: date,
-    end_date: date,
-    sights: List[Dict[str, Any]],
-    dining: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Compact, lossless pass of normalized lists to transport-services."""
+# =============================================================================
+# NEW endpoint: /plan_experience (multi-city aggregator)
+# =============================================================================
+@app.post("/plan_experience", response_model=PlannerResponse)
+async def plan_experience(
+    req: PlannerRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")
+):
+    t0 = time.time()
+    logger.info(
+        "plan_experience received",
+        extra=_ctx(
+            user_id=req.user_id,
+            destination=req.destination,
+            depart=str(req.depart_date) if req.depart_date else None,
+            return_date=str(req.return_date) if req.return_date else None,
+            pax=req.pax,
+            segments=len(req.segments) if req.segments else 0,
+        ),
+    )
+
+    # Build segments from legacy params if needed
+    segments: List[Segment] = list(req.segments or [])
+    if not segments:
+        segments = [Segment(city=req.destination or "", in_date=req.depart_date, out_date=req.return_date)]
+
+    timeout_default = httpx.Timeout(PER_CALL_TIMEOUT_SECS, connect=2.0)
+    headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+    sem = asyncio.Semaphore(MAX_PARALLEL_CALLS)
+
+    async def _post(cli: ServiceClient, path: str, payload: Dict[str, Any],
+                    tmo: Union[float, httpx.Timeout, None] = None, retries: int = 2, backoff: float = 0.4):
+        async with sem:
+            return await cli.post_json(path, json=payload, extra_headers=headers, timeout=tmo or timeout_default, retries=retries, backoff=backoff)
+
+    # -------- 1) Dining: single batch call for all segments
+    dining_payload = _build_dining_payload_for_segments(segments, req.prefs)
+    dining_resp: Dict[str, Any] = {}
+    try:
+        dining_timeout = httpx.Timeout(DINING_TIMEOUT_SECS, connect=DINING_CONNECT_SECS)
+        dining_resp = await dining_cli.post_json(
+            "/suggest",
+            json=dining_payload,
+            extra_headers=headers,
+            timeout=dining_timeout,
+            retries=DINING_RETRIES,
+            backoff=0.6,
+        )
+        logger.info(
+            "dining batch ok",
+            extra=_ctx(
+                cities=[s.city for s in segments],
+                locations=len(dining_payload["locations"]),
+                timeout_total=DINING_TIMEOUT_SECS,
+                timeout_connect=DINING_CONNECT_SECS,
+                retries=DINING_RETRIES,
+            ),
+        )
+    except HTTPException as e:
+        logger.warning("dining http error", extra=_ctx(detail=str(e.detail)))
+        dining_resp = {}
+    except Exception as e:
+        logger.error("dining error", extra=_ctx(error=str(e)), exc_info=True)
+        dining_resp = {}
+
+    # Per-city dining lists
+    per_city_dining: Dict[str, List[Dict[str, Any]]] = {}
+    if dining_resp:
+        for s in segments:
+            per_city_dining[s.city] = _normalize_dining_items_from_suggest(dining_resp, s.city, min(RESULT_LIMIT, 12))
+
+    # -------- 2) Sightseeing: fanout per city
+    per_city_sights: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        tasks: Dict[str, Awaitable[Any]] = {}
+        for s in segments:
+            hint_limit = min(RESULT_LIMIT, 12)
+            tasks[s.city] = _post(sight_cli, "/search", {"city": s.city, "prefs": req.prefs, "limit": hint_limit})
+        results, errs = await _gather(tasks)
+        if errs:
+            logger.warning("sightseeing sub-errors", extra=_ctx(errors=errs))
+        for s in segments:
+            raw = results.get(s.city) or {}
+            per_city_sights[s.city] = _normalize_sight_items(raw, s.city)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("sightseeing fanout error", extra=_ctx(error=str(e)), exc_info=True)
+
+    # -------- 3) If everything’s empty, return graceful
+    if not any(per_city_sights.values()) and not any(per_city_dining.values()):
+        logger.warning("no candidates available", extra=_ctx(cities=[s.city for s in segments]))
+        elapsed_ms = int((time.time() - t0) * 1000)
+        logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
+        return PlannerResponse(itinerary=[], errors={"transport": "no_candidates"})
+
+    # -------- 4) Prepare transport payload (multi-city)
     def _one(r: Dict[str, Any]) -> Dict[str, Any]:
         meta = r.get("meta") or {}
         ll = coords_of(r)
@@ -492,254 +582,149 @@ def _build_transport_candidates(
             "meta": meta,
         }
 
-    cand = {
-        "city": city,
-        "start_date": start_date.isoformat(),
-        "end_date": end_date.isoformat(),
-        "sightseeing": [_one(x) for x in sights],
-        "dining": [_one(x) for x in dining],
-    }
-    logger.info("transport candidates built", extra=_ctx(city=city, sights=len(cand["sightseeing"]), dining=len(cand["dining"])))
-    return cand
+    candidate_segments = []
+    for s in segments:
+        candidate_segments.append({
+            "city": s.city,
+            "start_date": s.in_date.isoformat(),
+            "end_date": s.out_date.isoformat(),
+            "sightseeing": [_one(x) for x in per_city_sights.get(s.city, [])],
+            "dining": [_one(x) for x in per_city_dining.get(s.city, [])],
+        })
 
-def _map_transport_to_itinerary(resp: Dict[str, Any], city: str) -> List[ItineraryItem]:
-    out: List[ItineraryItem] = []
-
-    def _mk(item: Dict[str, Any], fallback_day: int) -> Optional[ItineraryItem]:
-        if not isinstance(item, dict):
-            return None
-        day = int(item.get("day") or fallback_day or 1)
-        start_time = str(item.get("start_time") or "09:00")
-        end_time   = str(item.get("end_time") or "10:00")
-        title = str(item.get("title") or item.get("name") or "Activity")
-        tags = [str(t).lower() for t in (item.get("tags") or [])]
-        meta = item.get("meta") or {}
-
-        if "lat" in item and "lng" in item:
-            meta = {**meta, "lat": item.get("lat"), "lng": item.get("lng")}
-
-        location = str(item.get("location") or item.get("city") or city)
-        try:
-            return ItineraryItem(
-                day=day,
-                start_time=start_time,
-                end_time=end_time,
-                title=title,
-                location=location,
-                tags=tags,
-                meta=meta
-            )
-        except Exception:
-            return None
-
-    # 1) direct itinerary
-    if isinstance(resp, dict) and isinstance(resp.get("itinerary"), list):
-        for it in resp["itinerary"]:
-            x = _mk(it, it.get("day") if isinstance(it, dict) else 1)
-            if x: out.append(x)
-        return out
-
-    # 2) summarized_day_wise / raw_day_wise / day_wise as LIST
-    for key in ("summarized_day_wise", "raw_day_wise", "day_wise"):
-        blocks = resp.get(key)
-        if isinstance(blocks, list):
-            for block in blocks:
-                day = int(block.get("day") or 1) if isinstance(block, dict) else 1
-                items = (block or {}).get("items") if isinstance(block, dict) else None
-                if isinstance(items, list):
-                    for it in items:
-                        x = _mk(it, day)
-                        if x: out.append(x)
-            if out:
-                return out
-
-    # 3) raw_day_wise / day_wise as DICT (transport-service shape)
-    for key in ("raw_day_wise", "day_wise"):
-        daymap = resp.get(key)
-        if isinstance(daymap, dict):
-            block_start = {"morning": "09:00", "afternoon": "13:00", "evening": "18:00", "night": "20:00"}
-            block_end   = {"morning": "12:00", "afternoon": "17:00", "evening": "20:00", "night": "22:00"}
-            for idx, (day_label, day_data) in enumerate(daymap.items(), start=1):
-                blocks = (day_data or {}).get("blocks", [])
-                for b in blocks or []:
-                    bn = (b.get("block_name") or "").lower()
-                    start_time = block_start.get(bn, "09:00")
-                    end_time   = block_end.get(bn, "10:00")
-                    title = b.get("title") or b.get("block_name") or "Block"
-                    exps = b.get("experiences") or []
-                    if isinstance(exps, list) and exps:
-                        first = exps[0]
-                        if isinstance(first, dict) and first.get("name"):
-                            title = first["name"]
-                    meta = {k: v for k, v in b.items() if k not in {"title", "block_name"}}
-                    item = ItineraryItem(
-                        day=idx,
-                        start_time=start_time,
-                        end_time=end_time,
-                        title=str(title),
-                        location=city,
-                        tags=[bn] if bn else [],
-                        meta=meta
-                    )
-                    out.append(item)
-            if out:
-                return out
-
-    return out
-
-# ==============================================================================
-# NEW endpoint: /plan_experience (delegates to transport-services if we have candidates)
-# ==============================================================================
-@app.post("/plan_experience", response_model=PlannerResponse)
-async def plan_experience(
-    req: PlannerRequest,
-    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")
-):
-    t0 = time.time()
-    logger.info(
-        "plan_experience received",
-        extra=_ctx(user_id=req.user_id, destination=req.destination, depart=str(req.depart_date),
-                   return_date=str(req.return_date), pax=req.pax)
-    )
-
-    # Validate
-    if not req.destination:
-        raise HTTPException(400, "destination_required")
-    if req.return_date < req.depart_date:
-        raise HTTPException(400, "invalid_date_range")
-
-    city = req.destination
-    timeout = httpx.Timeout(PER_CALL_TIMEOUT_SECS, connect=2.0)
-    headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-    sem = asyncio.Semaphore(MAX_PARALLEL_CALLS)
-
-    async def _post(cli: ServiceClient, path: str, payload: Dict[str, Any], tmo: Union[float, httpx.Timeout, None] = None):
-        async with sem:
-            return await cli.post_json(path, json=payload, extra_headers=headers, timeout=tmo or timeout)
-
-    # ---- fanout (sightseeing + dining) with caching ----
-    fan_key = (
-        f"planner:fan:v3:{city}:{req.depart_date.isoformat()}:{req.return_date.isoformat()}:"
-        f"{hash(json.dumps(req.prefs, sort_keys=True))}:{RESULT_LIMIT}"
-    )
-    cached = await cache_get(fan_key)
-
-    sights_items: List[Dict[str, Any]] = []
-    dining_items: List[Dict[str, Any]] = []
-
-    if cached:
-        try:
-            fanout = json.loads(cached)
-            sights_items, dining_items = fanout.get("sights", []), fanout.get("dining", [])
-            logger.info("fanout cache hit", extra=_ctx(key=fan_key, sights=len(sights_items), dining=len(dining_items)))
-        except Exception as e:
-            logger.warning("fanout cache parse error", extra=_ctx(key=fan_key, error=str(e)))
-
-    if not sights_items or not dining_items:
-        sight_payload = {"city": city, "prefs": req.prefs, "limit": min(RESULT_LIMIT, 12)}
-        dining_payload = _build_dining_payload(city, req)
-
-        tasks = {
-            "sights_raw": asyncio.create_task(_post(sight_cli, "/search", sight_payload)),
-            "dining_raw": asyncio.create_task(_post(dining_cli, "/suggest", dining_payload)),
-        }
-        try:
-            results, errs = await _gather(tasks)
-            if errs:
-                logger.warning("fanout sub-errors", extra=_ctx(errors=errs))
-            sights_items = _normalize_sight_items(results.get("sights_raw"), city)
-            dining_items = _normalize_dining_items_from_suggest(
-                results.get("dining_raw") or {}, city, min(RESULT_LIMIT, 12)
-            )
-            await cache_set(fan_key, json.dumps({"sights": sights_items, "dining": dining_items}), ttl=300)
-            logger.info("fanout fresh", extra=_ctx(sights=len(sights_items), dining=len(dining_items)))
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error("planner fanout error", extra=_ctx(error=str(e)), exc_info=True)
-
-    # If we still have NO candidates at all, do not call transport; return graceful response
-    if not sights_items and not dining_items:
-        logger.warning("no candidates available", extra=_ctx(city=city))
-        elapsed_ms = int((time.time() - t0) * 1000)
-        logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
-        return PlannerResponse(
-            itinerary=[],
-            errors={"transport": "no_candidates: sightseeing and dining lists are empty"}
-        )
-
-    # ---- allow optional custom hooks without breaking anything ----
-    try:
-        import utilities as planner_utils  # optional extension hooks
-    except Exception:
-        planner_utils = None
-
-    merged = _call_or_fallback("merge_deduplicate_items", planner_utils, [sights_items, dining_items], _merge_dedupe_fallback)
-    merged = _call_or_fallback("clamp_budget", planner_utils, [merged, req.budget], lambda items, budget: items)
-    ranked = _call_or_fallback("score_and_rank_results", planner_utils, [merged, req.prefs], _rank_fallback)
-    _ = _call_or_fallback("select_top_k", planner_utils, [ranked, min(RESULT_LIMIT, 12)], lambda items, k: items[:k])
-
-    # ---- DELEGATE itinerary composition to transport-services (only if we have data) ----
-    candidates = _build_transport_candidates(
-        city=city,
-        start_date=req.depart_date,
-        end_date=req.return_date,
-        sights=sights_items,
-        dining=dining_items,
-    )
-    if not (candidates.get("sightseeing") or candidates.get("dining")):
-        logger.warning("transport short-circuit: empty candidates", extra=_ctx(city=city))
-        elapsed_ms = int((time.time() - t0) * 1000)
-        logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
-        return PlannerResponse(
-            itinerary=[],
-            errors={"transport": "no_candidates: nothing to plan"}
-        )
-
+    # Back-compat with transport-service (expects `candidates`)
     transport_payload = {
         "user_id": req.user_id,
-        "city": city,
-        "date_range": {
-            "start_date": req.depart_date.isoformat(),
-            "end_date": req.return_date.isoformat(),
-        },
-        "candidates": candidates,
-        "prefs": req.prefs or {},
-        "budget": req.budget,
-        "pax": req.pax,
         "origin": req.origin,
+        "pax": req.pax,
+        "budget": req.budget,
+        "prefs": req.prefs or {},
+        # Keep both keys to satisfy old/new contracts:
+        "segments": candidate_segments,       # internal
+        "candidates": candidate_segments      # transport-service contract
     }
 
+    # -------- 5) Call transport with graceful fallback on schema mismatch
     try:
-        # allow longer timeout for transport planning
         transport_resp = await transport_cli.post_json("/plan_from_candidates", transport_payload, timeout=120.0)
-        logger.info("transport response ok", extra=_ctx(city=city))
+        logger.info("transport response ok", extra=_ctx(cities=[s.city for s in segments]))
     except HTTPException as e:
-        logger.warning("transport http error", extra=_ctx(error=str(e.detail)))
-        return PlannerResponse(itinerary=[], errors={"transport": str(e.detail)})
+        # If 502 wrapping a 422 from transport complaining about `candidates`, retry with minimal
+        detail_str = str(e.detail)
+        if "422" in detail_str and "candidates" in detail_str.lower():
+            minimal_payload = {
+                "user_id": req.user_id,
+                "pax": req.pax,
+                "budget": req.budget,
+                "prefs": req.prefs or {},
+                "candidates": candidate_segments,
+            }
+            transport_resp = await transport_cli.post_json("/plan_from_candidates", minimal_payload, timeout=120.0)
+        else:
+            logger.warning("transport http error (no retry)", extra=_ctx(detail=detail_str))
+            return PlannerResponse(itinerary=[], errors={"transport": detail_str})
     except Exception as e:
         logger.error("transport error", extra=_ctx(error=str(e)), exc_info=True)
         return PlannerResponse(itinerary=[], errors={"transport": f"{e.__class__.__name__}: {e}"})
 
-    # ---- Map transport response back to PlannerResponse.itinerary ----
+    # -------- 6) Map transport (support multi-city and legacy shapes)
+    def _map(resp: Dict[str, Any]) -> List[ItineraryItem]:
+        out: List[ItineraryItem] = []
+
+        def _mk(item: Dict[str, Any], fallback_day: int, city_fallback: str) -> Optional[ItineraryItem]:
+            if not isinstance(item, dict):
+                return None
+            day = int(item.get("day") or fallback_day or 1)
+            start_time = str(item.get("start_time") or "09:00")
+            end_time   = str(item.get("end_time") or "10:00")
+            title = str(item.get("title") or item.get("name") or "Activity")
+            tags = [str(t).lower() for t in (item.get("tags") or [])]
+            meta = item.get("meta") or {}
+            if "lat" in item and "lng" in item:
+                meta = {**meta, "lat": item.get("lat"), "lng": item.get("lng")}
+            location = str(item.get("location") or item.get("city") or city_fallback)
+            try:
+                return ItineraryItem(day=day, start_time=start_time, end_time=end_time, title=title, location=location, tags=tags, meta=meta)
+            except Exception:
+                return None
+
+        # Multi-city: {"segments":[{"city":"X","itinerary":[...]}, ...]}
+        segs = resp.get("segments")
+        if isinstance(segs, list) and segs:
+            for seg in segs:
+                city_name = seg.get("city") or "Unknown"
+                it = seg.get("itinerary") or []
+                for idx, item in enumerate(it, start=1):
+                    x = _mk(item, item.get("day") or idx, city_name)
+                    if x: out.append(x)
+            if out:
+                return out
+
+        # Legacy single-city mappings (fallbacks)
+        for key in ("itinerary",):
+            it = resp.get(key)
+            if isinstance(it, list):
+                for idx, item in enumerate(it, start=1):
+                    x = _mk(item, item.get("day") or idx, segments[0].city)
+                    if x: out.append(x)
+                if out:
+                    return out
+
+        for key in ("summarized_day_wise", "raw_day_wise", "day_wise"):
+            blocks = resp.get(key)
+            if isinstance(blocks, list):
+                for block in blocks:
+                    day = int(block.get("day") or 1) if isinstance(block, dict) else 1
+                    items = (block or {}).get("items") if isinstance(block, dict) else None
+                    if isinstance(items, list):
+                        for it in items:
+                            x = _mk(it, day, segments[0].city)
+                            if x: out.append(x)
+                if out:
+                    return out
+
+        for key in ("raw_day_wise", "day_wise"):
+            daymap = resp.get(key)
+            if isinstance(daymap, dict):
+                block_start = {"morning": "09:00", "afternoon": "13:00", "evening": "18:00", "night": "20:00"}
+                block_end   = {"morning": "12:00", "afternoon": "17:00", "evening": "20:00", "night": "22:00"}
+                for idx, (day_label, day_data) in enumerate(daymap.items(), start=1):
+                    blocks = (day_data or {}).get("blocks", [])
+                    for b in blocks or []:
+                        bn = (b.get("block_name") or "").lower()
+                        start_time = block_start.get(bn, "09:00")
+                        end_time   = block_end.get(bn, "10:00")
+                        title = b.get("title") or b.get("block_name") or "Block"
+                        exps = b.get("experiences") or []
+                        if isinstance(exps, list) and exps:
+                            first = exps[0]
+                            if isinstance(first, dict) and first.get("name"):
+                                title = first["name"]
+                        meta = {k: v for k, v in b.items() if k not in {"title", "block_name"}}
+                        item = ItineraryItem(day=idx, start_time=start_time, end_time=end_time, title=str(title), location=segments[0].city, tags=[bn] if bn else [], meta=meta)
+                        out.append(item)
+                if out:
+                    return out
+        return out
+
     try:
-        itinerary_items = _map_transport_to_itinerary(transport_resp or {}, city)
+        itinerary_items = _map(transport_resp or {})
         logger.info("mapped transport response", extra=_ctx(items=len(itinerary_items)))
     except Exception as e:
         logger.error("map transport response error", extra=_ctx(error=str(e)), exc_info=True)
         itinerary_items = []
 
-    # Persist (non-fatal) whatever we got back
+    # -------- 7) Persist (non-fatal)
     try:
         async with get_session() as s:
-            it_id = await insert_itinerary(s, req.user_id, city, {
+            it_id = await insert_itinerary(s, req.user_id, ",".join([seg.city for seg in segments]), {
                 **req.model_dump(),
                 "transport_payload": transport_payload,
                 "transport_response": transport_resp,
             })
             await bulk_insert_items(s, it_id, [i.model_dump() for i in itinerary_items])
             await s.commit()
-            logger.info("persisted itinerary", extra=_ctx(user_id=req.user_id, city=city, items=len(itinerary_items)))
+            logger.info("persisted itinerary", extra=_ctx(user_id=req.user_id, cities=[seg.city for seg in segments], items=len(itinerary_items)))
     except Exception as e:
         logger.warning("planner db persist error", extra=_ctx(error=str(e)))
 
@@ -747,9 +732,9 @@ async def plan_experience(
     logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
     return PlannerResponse(itinerary=itinerary_items, errors={})
 
-# ==============================================================================
+# =============================================================================
 # OLD endpoints (kept for full backward-compatibility with your FE)
-# ==============================================================================
+# =============================================================================
 from models import (
     SuggestExperienceRequest, SuggestExperienceResponse,
     PlanExperienceRequest, PlanExperienceResponse,
@@ -761,15 +746,10 @@ from models import (
 async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
     logger.info("legacy manage_day_wise_itinerary called", extra=_ctx(user_id=req.user_id))
     state = get_user_state(req.user_id)
-
     updated_experiences_data = state.get("raw_experience_response")
     consolidated_updates_list = state.get("consolidated_updates_list")
-
     consolidated_updates_with_conflicts = merge_diff_results(consolidated_updates_list)
-    final_consolidated_updates = clean_conflicts_with_truth(
-        consolidated_updates_with_conflicts,
-        updated_experiences_data,
-    )
+    final_consolidated_updates = clean_conflicts_with_truth(consolidated_updates_with_conflicts, updated_experiences_data)
 
     payload = {
         "user_id": req.user_id,
@@ -793,18 +773,12 @@ async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
         "remove_experiences_by_city": final_consolidated_updates["remove_experiences_by_city"],
     }
 
-    microservice_response = await call_microservice(
-        f"{TRANSPORT_URL}/manage_day_wise_itinerary",
-        payload=payload,
-    )
+    microservice_response = await call_microservice(f"{TRANSPORT_URL}/manage_day_wise_itinerary", payload=payload)
 
     await save_user_state(req.user_id, "raw_itinerary_response", microservice_response.get("raw_day_wise"))
     await save_user_state(req.user_id, "ideal_route_object", microservice_response.get("ideal_route_object"))
 
-    return ManageDayWiseItineraryResponse(
-        user_id=req.user_id,
-        summarized_day_wise=microservice_response.get("summarized_day_wise"),
-    )
+    return ManageDayWiseItineraryResponse(user_id=req.user_id, summarized_day_wise=microservice_response.get("summarized_day_wise"))
 
 @app.post("/get_updated_state", response_model=GetUpdatedStateResponse)
 async def get_updated_state(req: GetUpdatedStateRequest):
@@ -819,7 +793,7 @@ async def get_updated_state(req: GetUpdatedStateRequest):
         ideal_route_object=state.get("ideal_route_object"),
     )
 
-# ==============================================================================
+# =============================================================================
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8005"))

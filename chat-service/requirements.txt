@@ -1,11 +1,11 @@
-fastapi>=0.111
-uvicorn>=0.30
+fastapi
+uvicorn
 langchain
 langchain-google-genai
 aiohttp
 langgraph-supervisor
-google-genai>=0.3.1
-httpx>=0.25
+google-genai
+httpx
 pydantic
 SQLAlchemy[asyncio]
 asyncpg

@@ -1,12 +1,16 @@
+# utils.py
 from __future__ import annotations
 
 import asyncio
 import json
 import math
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from pydantic import BaseModel, Field
+
+log = logging.getLogger("sightseeing-utils")
 
 # -----------------------------------------------------------------------------
 # Google Places (v1) constants
@@ -14,9 +18,6 @@ from pydantic import BaseModel, Field
 TEXTSEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 
 # Minimal, safe FieldMask for Text Search v1.
-# NOTE:
-# - Place fields are prefixed with "places."
-# - Wrapper fields such as nextPageToken are not.
 FIELD_MASK = (
     "places.id,"
     "places.displayName,"
@@ -31,7 +32,6 @@ RESULTS_PER_PAGE = 20  # Google returns up to ~20 per page typically
 # Transient statuses to retry (rate limits / server errors)
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 
-
 # -----------------------------------------------------------------------------
 # Public models used by /search
 # -----------------------------------------------------------------------------
@@ -41,12 +41,12 @@ class Item(BaseModel):
     place_id: Optional[str] = None
     lat: Optional[float] = None
     lng: Optional[float] = None
-    map_url: Optional[str] = None           # ✅ added
-    directions_url: Optional[str] = None    # ✅ added
+    map_url: Optional[str] = None
+    directions_url: Optional[str] = None
     day: int = 1
     dwell_min: Optional[int] = None
+    rating: Optional[float] = None           # <-- NEW: explicit rating for sorting/consumers
     tags: List[str] = Field(default_factory=list)
-
 
 # -----------------------------------------------------------------------------
 # Errors
@@ -60,7 +60,6 @@ class PlacesAPIError(RuntimeError):
         self.status_code = status_code
         self.detail = detail
 
-
 # -----------------------------------------------------------------------------
 # JSON util
 # -----------------------------------------------------------------------------
@@ -70,7 +69,6 @@ def stable_json(d: Dict[str, Any]) -> str:
         return json.dumps(d, sort_keys=True, ensure_ascii=False)
     except Exception:
         return str(d)
-
 
 # -----------------------------------------------------------------------------
 # Low-level Text Search call with retries/backoff + required FieldMask
@@ -85,13 +83,6 @@ async def places_text_search(
     max_retries: int = 3,
     base_backoff: float = 0.5,
 ) -> Dict[str, Any]:
-    """
-    Call Places Text Search v1 with proper headers and FieldMask.
-    Retries on transient errors (429/5xx).
-
-    Raises:
-        PlacesAPIError on non-success after retries, with .status_code and .detail
-    """
     if not api_key:
         raise PlacesAPIError(401, {"error": "missing_api_key"}, message="GOOGLE_MAPS_API_KEY is empty")
 
@@ -109,47 +100,53 @@ async def places_text_search(
 
     while attempt <= max_retries:
         try:
+            log.debug("places_text_search_begin", extra={"attempt": attempt, "query": text_query[:100]})
             async with httpx.AsyncClient(timeout=timeout_secs) as cli:
                 resp = await cli.post(TEXTSEARCH_URL, headers=headers, json=body)
 
-            # Success
             if 200 <= resp.status_code < 300:
+                log.info("places_text_search_ok", extra={"status": resp.status_code})
                 return resp.json() if resp.content else {}
 
-            # Error path
-            # Try to parse Google's error payload for clarity
             try:
                 detail = resp.json()
             except Exception:
                 detail = {"text": resp.text}
 
-            # Retry on transient errors
             if resp.status_code in TRANSIENT_STATUS and attempt < max_retries:
-                sleep_for = base_backoff * (2 ** attempt)  # exponential backoff
+                sleep_for = base_backoff * (2 ** attempt)
+                log.warning(
+                    "places_text_search_retry",
+                    extra={"status": resp.status_code, "sleep_sec": sleep_for, "attempt": attempt},
+                )
                 await asyncio.sleep(sleep_for)
                 attempt += 1
                 continue
 
-            # Non-retryable (or retries exhausted)
+            log.warning("places_text_search_fail", extra={"status": resp.status_code, "detail": detail})
             raise PlacesAPIError(resp.status_code, detail)
 
         except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError) as e:
             last_exc = e
             if attempt < max_retries:
                 sleep_for = base_backoff * (2 ** attempt)
+                log.warning(
+                    "places_text_search_timeout_retry",
+                    extra={"error": str(e), "sleep_sec": sleep_for, "attempt": attempt},
+                )
                 await asyncio.sleep(sleep_for)
                 attempt += 1
                 continue
+            log.error("places_text_search_timeout_exhausted", extra={"error": str(e)})
             raise PlacesAPIError(504, {"error": str(e)}, message="Places request timed out") from e
 
         except httpx.HTTPError as e:
-            # Other HTTP client errors (DNS, TLS, etc.)
             last_exc = e
+            log.error("places_text_search_http_error", extra={"error": str(e)})
             raise PlacesAPIError(502, {"error": str(e)}, message="Places HTTP client error") from e
 
-    # Should not reach here; safety net
+    log.error("places_text_search_unknown_fail", extra={"last_exc": str(last_exc) if last_exc else None})
     raise PlacesAPIError(500, {"error": str(last_exc) if last_exc else "unknown"})
-
 
 # -----------------------------------------------------------------------------
 # “Fanout” Google search with pagination
@@ -162,12 +159,6 @@ async def google_search(
     timeout_secs: float,
     pagination_delay_s: float,
 ) -> List[Dict[str, Any]]:
-    """
-    Perform a multi-page Places Text Search to collect up to `limit` results.
-
-    Query pattern: "tourist attractions in <city> [prefs]"
-    """
-    # Build human-friendly query
     kw: List[str] = []
     diet = prefs.get("diet")
     cuisine = prefs.get("cuisine")
@@ -181,9 +172,10 @@ async def google_search(
     out: List[Dict[str, Any]] = []
     next_token: Optional[str] = None
 
-    # Estimate how many pages we might need (guard against crazy limits)
     pages_needed = max(1, math.ceil(limit / RESULTS_PER_PAGE))
     pages_fetched = 0
+
+    log.info("google_search_begin", extra={"city": city, "limit": limit, "pages_needed": pages_needed})
 
     while len(out) < limit and pages_fetched < pages_needed:
         data = await places_text_search(
@@ -191,32 +183,28 @@ async def google_search(
             text_query=query,
             timeout_secs=timeout_secs,
             page_token=next_token,
-            field_mask=FIELD_MASK,  # keep payload lean; change to "*" for manual debugging only
+            field_mask=FIELD_MASK,
         )
 
         places = data.get("places", []) or []
         out.extend(places)
         pages_fetched += 1
+        log.debug("google_search_page", extra={"city": city, "page": pages_fetched, "received": len(places)})
 
         next_token = data.get("nextPageToken")
         if not next_token or not places:
             break
 
-        # Respect server pacing between paginated calls
         await asyncio.sleep(pagination_delay_s)
 
-    return out[:limit]
-
+    out = out[:limit]
+    log.info("google_search_done", extra={"city": city, "collected": len(out)})
+    return out
 
 # -----------------------------------------------------------------------------
 # Helpers for best place or coords resolution
 # -----------------------------------------------------------------------------
 def pick_best_place(places: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """
-    Choose the single 'best' place:
-    1) highest userRatingCount
-    2) if tie, highest rating
-    """
     if not places:
         return None
     return sorted(
@@ -225,34 +213,34 @@ def pick_best_place(places: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         reverse=True,
     )[0]
 
-
 async def resolve_text_to_coords(
     query: str,
     api_key: str,
     timeout_secs: float,
-) -> Optional[Tuple[float, float]]:  # (lat, lng)
-    """
-    Resolve a free-text query ("Colosseum, Rome, Italy") to (lat, lng) via Places v1.
-    Returns None if nothing suitable found or if coords missing.
-    """
+) -> Optional[Tuple[float, float]]:
+    log.debug("resolve_text_to_coords_begin", extra={"query": query[:120]})
     data = await places_text_search(api_key, query, timeout_secs, field_mask=FIELD_MASK)
     best = pick_best_place(data.get("places", []) or [])
     if not best:
+        log.info("resolve_text_to_coords_noresult", extra={"query": query[:120]})
         return None
     loc = best.get("location") or {}
     lat = loc.get("latitude")
     lng = loc.get("longitude")
     if lat is None or lng is None:
+        log.info("resolve_text_to_coords_missing_coords", extra={"query": query[:120]})
         return None
-    return float(lat), float(lng)
-
+    coords = (float(lat), float(lng))
+    log.debug("resolve_text_to_coords_ok", extra={"query": query[:120], "lat": coords[0], "lng": coords[1]})
+    return coords
 
 # -----------------------------------------------------------------------------
-# Normalizer for /search items
+# Normalizer for /search items (NOW SORTS BY RATING DESC)
 # -----------------------------------------------------------------------------
 def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseeing") -> List[Item]:
     """
     Convert raw Places results to Item models used by /search.
+    Adds explicit `rating` and sorts items by rating (desc), stable by title.
     Includes map_url and directions_url (if we have an id or lat/lng).
     """
     items: List[Item] = []
@@ -271,12 +259,10 @@ def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseei
         if isinstance(rating, (int, float)):
             tags.append(f"rating:{rating}")
 
-        # Build URLs
         map_url = f"https://www.google.com/maps/place/?q=place_id:{pid}" if pid else None
         directions_url = None
         if lat is not None and lng is not None:
             try:
-                # Keep as floats to avoid scientific notation weirdness
                 directions_url = f"https://www.google.com/maps/dir/?api=1&destination={float(lat)},{float(lng)}"
             except Exception:
                 directions_url = None
@@ -288,46 +274,44 @@ def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseei
                 place_id=pid,
                 lat=float(lat) if lat is not None else None,
                 lng=float(lng) if lng is not None else None,
-                map_url=map_url,                     # ✅ include map_url
-                directions_url=directions_url,       # ✅ include directions_url
+                map_url=map_url,
+                directions_url=directions_url,
                 day=1,
                 dwell_min=90,
+                rating=float(rating) if isinstance(rating, (int, float)) else None,  # <-- keep explicit
                 tags=tags,
             )
         )
-    return items
 
+    # --- NEW: sort by rating desc, then by title asc for stability
+    items.sort(key=lambda x: ((x.rating or 0.0), x.title or ""), reverse=True)
+
+    log.info("normalize_items", extra={"count": len(items)})
+    return items
 
 # -----------------------------------------------------------------------------
 # Summarizer (unchanged behavior – strips IDs/coords for UI)
 # -----------------------------------------------------------------------------
 def strip_ids_and_coordinates(data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Remove IDs and coordinates while preserving the hierarchy for lightweight UI displays.
-    """
     cleaned: List[Dict[str, Any]] = []
     for country in data:
         c = {"name": country.get("name"), "regions": []}
         for region in country.get("regions", []):
             r = {"name": region.get("name"), "cities": []}
-            for city in region.get("cities", []):
+            for city in region.get("cities", []) or []:
                 ct = {"name": city.get("name"), "experiences": []}
-                for exp in city.get("experiences", []):
+                for exp in city.get("experiences", []) or []:
                     ct["experiences"].append({"name": exp.get("name")})
                 r["cities"].append(ct)
             c["regions"].append(r)
         cleaned.append(c)
+    log.debug("strip_ids_and_coordinates", extra={"countries": len(cleaned)})
     return cleaned
-
 
 # -----------------------------------------------------------------------------
 # Diff (unchanged behavior)
 # -----------------------------------------------------------------------------
 def diff_experiences_data(original: List[Dict[str, Any]], updated: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    Compare two hierarchical travel datasets and return structured differences.
-    Detects additions/removals cascaded across country/region/city/experience levels.
-    """
     def list_to_dict(lst):
         return {item["id"]: item["name"] for item in lst}
 
@@ -360,7 +344,6 @@ def diff_experiences_data(original: List[Dict[str, Any]], updated: List[Dict[str
         if removed_regions:
             results["regions_remove_by_country"][cid] = removed_regions
 
-            # Cascade city/experience removals under removed regions
             for rid in removed_regions:
                 orig_cities = {c["id"]: c for c in orig_regions[rid].get("cities", [])}
                 if orig_cities:
@@ -370,7 +353,6 @@ def diff_experiences_data(original: List[Dict[str, Any]], updated: List[Dict[str
                     if orig_exps:
                         results["remove_experiences_by_city"][city_id] = orig_exps
 
-    # Surviving regions: compare cities and experiences
     for rid, upd_region in upd_regions.items():
         upd_cities = {c["id"]: c for c in upd_region.get("cities", [])}
         orig_cities = {c["id"]: c for c in orig_regions.get(rid, {}).get("cities", [])}
@@ -398,7 +380,6 @@ def diff_experiences_data(original: List[Dict[str, Any]], updated: List[Dict[str
         if removed_exps:
             results["remove_experiences_by_city"][city_id] = removed_exps
 
-    # Cascade when an entire country disappears
     for cid, orig_country in orig_countries.items():
         if cid not in upd_countries:
             orig_regions = {r["id"]: r for r in orig_country.get("regions", [])}
@@ -414,4 +395,5 @@ def diff_experiences_data(original: List[Dict[str, Any]], updated: List[Dict[str
                     if orig_exps:
                         results["remove_experiences_by_city"][city_id] = orig_exps
 
+    log.debug("diff_experiences_data_done")
     return results

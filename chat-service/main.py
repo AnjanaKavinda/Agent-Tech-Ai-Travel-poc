@@ -1,261 +1,171 @@
-from __future__ import annotations
+# main.py
+from fastapi import FastAPI
+from multi_agents import invoke_agent
+from typing import Dict
+from agent_prompts_schemas import ChatResponse, ChatInput
+from utility_funcs import call_get_updated_state, connect_database_and_get_a_thread_id, save_conversation_thread_to_db, \
+    fetch_conversation_thread_from_db
 
-import os, uuid, asyncio, json
-from typing import Any, Dict, Optional
-from contextlib import asynccontextmanager
+app = FastAPI()
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from pydantic import BaseModel
+# Global temp state storage for all users
+session_states: Dict[str, dict] = {}
 
-# Optional google client hardening (safe if libs missing)
-try:
-    import google.genai.client as _ggc  # type: ignore
-    def _safe_client_del(self):
-        try:
-            close = getattr(self, "close", None)
-            if callable(close):
-                try: close()
-                except Exception: pass
-        except Exception: pass
-    if hasattr(_ggc, "Client") and hasattr(_ggc.Client, "__del__"):
-        _ggc.Client.__del__ = _safe_client_del  # type: ignore
-except Exception:
-    pass
 
-try:
-    from google.genai._api_client import BaseApiClient  # type: ignore
-    async def _safe_aclose(self):
-        cli = getattr(self, "_async_httpx_client", None)
-        if cli is not None:
-            try: await cli.aclose()
-            except Exception: pass
-    if hasattr(BaseApiClient, "aclose"):
-        BaseApiClient.aclose = _safe_aclose  # type: ignore
-except Exception:
-    pass
-
-# Schemas (fallbacks if your module not present)
-try:
-    from agent_prompts_schemas import ChatInput, ChatResponse
-except Exception:
-    class ChatInput(BaseModel):
-        message: str
-        thread_id: Optional[str] = None
-    class ChatResponse(BaseModel):
-        user_id: str
-        thread_id: str
-        text: str
-        plan: Optional[Dict[str, Any]] = None
-        suggestions: list[str] = []
-        meta: Dict[str, Any] = {}
-
-# Orchestrator (fallback)
-try:
-    from multi_agents import invoke_agent
-except Exception:
-    async def invoke_agent(user_id: str, message: str, state: Dict[str, Any], planner_call):
-        plan = await planner_call({"user_id": user_id, "destination": state.get("last_city") or "Destination"})
-        return {"text": "Okay.", "plan": plan}
-
-# Utilities (fallback)
-try:
-    from utility_funcs import (
-        call_get_updated_state,
-        connect_database,
-        save_conversation_thread_to_db,
-        fetch_conversation_thread_from_db,
-    )
-except Exception:
-    def call_get_updated_state(**kw): return kw
-    def connect_database(): pass
-    def save_conversation_thread_to_db(**kw): pass
-    def fetch_conversation_thread_from_db(user_id, thread_id): return None
-
-import httpx
-
-class ServiceClient:
-    def __init__(self, base_url: str, default_headers: Optional[Dict[str, str]] = None):
-        self.base_url = base_url.rstrip("/")
-        self.default_headers = default_headers or {}
-    async def post_json(self, path: str, json: Dict[str, Any], extra_headers: Optional[Dict[str, str]]=None,
-                        timeout: Optional[httpx.Timeout]=None, retries: int=2, backoff: float=0.4):
-        url = f"{self.base_url}{path}"
-        headers = {**self.default_headers, **(extra_headers or {})}
-        timeout = timeout or httpx.Timeout(8.0, connect=2.0)
-        last_err = None
-        async with httpx.AsyncClient(timeout=timeout) as cli:
-            for attempt in range(retries + 1):
-                try:
-                    r = await cli.post(url, json=json, headers=headers)
-                    r.raise_for_status()
-                    return r.json()
-                except Exception as e:
-                    last_err = e
-                    await asyncio.sleep(backoff * (2 ** attempt))
-        raise HTTPException(502, f"downstream_error:{type(last_err).__name__}:{last_err}")
-
-# DB
-from db import get_session
-from repo import upsert_conversation, insert_message
-
-@asynccontextmanager
-async def _open_session():
-    # guard against async-generator style impls
-    cm = get_session()
-    if hasattr(cm, "__aenter__"):
-        async with cm as s:
-            yield s
-        return
-    s = None
-    try:
-        s = await cm.__anext__()  # type: ignore
-        yield s
-    finally:
-        try:
-            await cm.aclose()  # type: ignore
-        except Exception:
-            pass
-
-SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
-#PLANNER_URL = os.getenv("PLANNER_URL", "http://travel-planner-service:8000")
-PLANNER_URL = os.getenv("PLANNER_URL", "http://localhost:8005")
-planner_client = ServiceClient(PLANNER_URL, default_headers={"X-Service-Auth": SERVICE_TOKEN})
-
-SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
-session_states: Dict[str, Dict[str, Any]] = {}
-_seen_at: Dict[str, float] = {}
-
-def _touch(uid: str) -> None:
-    _seen_at[uid] = asyncio.get_event_loop().time()
-
-def _gc_sessions() -> None:
-    now = asyncio.get_event_loop().time()
-    expired = [uid for uid, ts in _seen_at.items() if now - ts > SESSION_TTL_SECONDS]
-    for uid in expired:
-        session_states.pop(uid, None); _seen_at.pop(uid, None)
-
-def _ensure_user_session(user_id: str) -> None:
+def get_or_create_user_session(user_id):
     if user_id not in session_states:
         session_states[user_id] = {
-            "current_thread_id": None,
-            "conversation_thread_history": [],
-            "user_config": {},
-            "parsed": {},
+            "thread_id": None,
+            "conversation_thread_history": None,
+            "user_config": {
+                "user_id": user_id,
+                "thread_id": None,
+                "experiences": None,
+                "itinerary": None,
+            }
         }
+    return session_states[user_id]
 
-def _user_from_auth(authorization: Optional[str]) -> str:
-    return "demo_user" if not authorization else "user_001"
 
-def _merge_structured_fields(target: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    out = dict(target)
-    for k in ("origin","destination","depart_date","return_date","pax","budget","prefs"):
-        v = (override or {}).get(k)
-        if v not in (None, "", {}):
-            out[k] = v
-    return out
+@app.post("/chat_service/message", response_model=ChatResponse)
+async def send_chat_message(chat_input: ChatInput):
+    # Conversation Thread Handling Notes:
+    #
+    # - There is a separate microservice endpoint responsible for populating a user's previous
+    #   conversation thread whenever the user switches between old threads.
+    #
+    # - This endpoint:
+    #     * Receives the user ID and the old conversation thread ID.
+    #     * Fetches the conversation history associated with that thread ID for the user.
+    #     * Sends the conversation history back to the client.
+    #
+    # - The client then populates and displays the fetched conversation history.
+    #
+    # - After the history is loaded, any new user message is sent to the /chat_service/message endpoint, along with:
+    #     * User ID
+    #     * Thread ID
+    #     * User message text
+    #
+    # - When a user switches to an old thread or starts a new conversation thread,
+    #   the current conversation history and related metadata — which are maintained
+    #   in the global state of the /chat_service/message microservice endpoint — are saved to the database.
+    #
+    # - For a new conversation thread:
+    #     * There is no need to populate the global state.
+    #     * The user ID, new thread ID, and user message text are sent directly to the /chat_service/message endpoint.
+    #
+    # - For an old conversation thread:
+    #     * The global state is populated with the conversation history and metadata
+    #       for the selected old thread ID.
 
-app = FastAPI(title="chat-service", version="3.0.0", docs_url="/docs")
+    # Session: A time period user is connected (online) with the client app.
+    # During a session, user can start new conversation threads or switch between old threads.
 
-@app.get("/health")
-async def health(): return {"status": "ok"}
+    user_id = chat_input.user_id
+    thread_id = chat_input.thread_id  # Can be None for new thread
+    message = chat_input.message
 
-@app.post("/message", response_model=ChatResponse)
-async def message(
-    payload: ChatInput,
-    authorization: Optional[str] = Header(default=None),
-    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
-    request: Request = None,
-):
-    user_id = _user_from_auth(authorization)
-    _gc_sessions(); _touch(user_id); _ensure_user_session(user_id)
+    # 1. User session not in global state → new session or fresh start
+    if user_id not in session_states:
+        if thread_id == "None":
+            print("New conversation thread for this user - fresh global state")
+            session_states[user_id] = get_or_create_user_session(user_id)
+            # Assign a new thread ID (simulate DB thread creation) # NOTE that this thread id must be global unique thread id in table
+            new_thread_id = connect_database_and_get_a_thread_id()
+            session_states[user_id]['thread_id'] = new_thread_id
+            session_states[user_id]['conversation_thread_history'] = []
+            session_states[user_id]['user_config']['thread_id'] = new_thread_id
+        else:
+            print("Old conversation thread selected, fetch from DB")
+            # Dummy placeholder: fetch conversation history and user config from DB
+            # Replace with real DB call
+            db_record = fetch_conversation_thread_from_db(user_id, thread_id)
+            if db_record is None:
+                raise Exception("Thread not found for user")
+            session_states[user_id] = get_or_create_user_session(user_id)
 
-    try:
-        await connect_database()  # now async
-    except Exception:
-        pass
+            session_states[user_id]['thread_id'] = thread_id
+            session_states[user_id]['conversation_thread_history'] = db_record['conversation_history']
+            session_states[user_id]['user_config'] = db_record['user_config']
 
-    thread_id = payload.thread_id or session_states[user_id]["current_thread_id"] or str(uuid.uuid4())
 
-    if session_states[user_id]["current_thread_id"] and thread_id != session_states[user_id]["current_thread_id"]:
-        try:
-            save_conversation_thread_to_db(
-                user_id=user_id,
-                thread_id=session_states[user_id]["current_thread_id"],
-                conversation_history=session_states[user_id]["conversation_thread_history"],
-                user_config=session_states[user_id]["user_config"],
-            )
-        except Exception:
+
+    else:
+        # 2. User session exists - check if thread switched or new thread started
+        current_thread_id = session_states[user_id]['thread_id']
+
+        if thread_id == current_thread_id:
+            print("Continuing the same thread - nothing special to do")
             pass
 
-    session_states[user_id]["current_thread_id"] = thread_id
-    session_states[user_id]["conversation_thread_history"].append({"role":"user","message":payload.message})
+        elif thread_id == "None":
+            print("New conversation thread started in same session")
+            # Save current thread to DB before resetting global state
+            save_conversation_thread_to_db(
+                user_id=user_id,
+                thread_id=current_thread_id,
+                conversation_history=session_states[user_id]['conversation_thread_history'],
+                user_config=session_states[user_id]['user_config']
+            )
+            # Reset global state for new thread
+            new_thread_id = connect_database_and_get_a_thread_id()
+            session_states[user_id]['thread_id'] = new_thread_id
+            session_states[user_id]['conversation_thread_history'] = []
+            session_states[user_id]['user_config']['thread_id'] = new_thread_id
 
-    # persist user msg
-    # try:
-    #     async with get_session() as s:
-    #         await upsert_conversation(s, thread_id, user_id)
-    #         await insert_message(s, thread_id, "user", payload.message, {})
-    #         await s.commit()
-    # except Exception as e:
-    #     print("chat db error (user msg):", e)
+        elif thread_id != current_thread_id:
+            print("User switched to a different old thread")
+            # Save current thread's conversation + config to DB
+            save_conversation_thread_to_db(
+                user_id=user_id,
+                thread_id=current_thread_id,
+                conversation_history=session_states[user_id]['conversation_thread_history'],
+                user_config=session_states[user_id]['user_config']
+            )
+            # Load requested thread from DB
+            db_record = fetch_conversation_thread_from_db(user_id, thread_id)
+            if db_record is None:
+                raise Exception(status_code=404, detail="Thread not found for user")
+            session_states[user_id]['thread_id'] = thread_id
+            session_states[user_id]['conversation_thread_history'] = db_record['conversation_history']
+            session_states[user_id]['user_config'] = db_record['user_config']
 
-    async def _planner_call(planner_payload: Dict[str, Any]) -> Dict[str, Any]:
-        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-        return await planner_client.post_json("/plan_experience", planner_payload, extra_headers=headers)
+    # TODO: Implement cleanup of the global state when a user session ends.
+    # This should include:
+    #   1. Persisting the user's state to the database.
+    #   2. Clearing the user's state from the global in-memory state store.
 
-    updated_state = call_get_updated_state(
-        user_id=user_id,
-        current_thread_id=thread_id,
-        user_config=session_states[user_id]["user_config"],
-        history=session_states[user_id]["conversation_thread_history"],
-    )
+    # 3. Now send user message to multi-agent LLM system
+    user_session = session_states[user_id]
+    thread_id = user_session["thread_id"]
+    user_config = user_session["user_config"]
 
-    agent_result: Dict[str, Any] = await invoke_agent(
-        user_id=user_id,
-        message=payload.message,
-        state=updated_state,
-        planner_call=_planner_call,
-    )
+    # print(f" user id {user_id}  thread id {user_session["thread_id"]}  user_config  {user_config}")
+    # print(f" user id {user_id}  thread id {user_session["thread_id"]} ")
 
-    if "parsed" in agent_result:
-        session_states[user_id]["parsed"] = _merge_structured_fields(
-            session_states[user_id]["parsed"], agent_result["parsed"]
-        )
+    raw_llm_response, prompt_list = await invoke_agent(message, user_config)
 
-    if "planner_request" in agent_result and isinstance(agent_result["planner_request"], dict):
-        plan = await _planner_call(agent_result["planner_request"])
-        agent_result["plan"] = plan
+    # 4. Append user message and agent response to conversation history in global state
+    user_session['conversation_thread_history'].append({
+        "user": message,
+        "agent": raw_llm_response
+    })
 
-    text = agent_result.get("text") or agent_result.get("reply") or "Okay."
-    session_states[user_id]["conversation_thread_history"].append({"role":"assistant","message":text})
+    # 5. Update user_config
+    updated_config, travel_data_objects = await call_get_updated_state(user_id, user_config)
+    user_session['user_config'] = updated_config
 
-    try:
-        async with get_session() as s:
-            await upsert_conversation(s, thread_id, user_id)
-            await insert_message(s, thread_id, "assistant", text, {"plan": bool(agent_result.get("plan"))})
-            await s.commit()
-    except Exception as e:
-        print("chat db error (assistant msg):", e)
-
-    _meta = agent_result.get("meta", {}) or {}
-    _objs = _meta.get("travel_data_objects") or []
-    _suggestions = agent_result.get("suggestions", []) or []
-
+    # 6. Return response
     return ChatResponse(
-        # canonical fields
-        response=text,
-        prompt_suggestion=(_suggestions[0] if _suggestions else ""),
-        travel_data_objects=_objs,
-        meta=_meta,
-
-        # keep these for back-compat
         user_id=user_id,
         thread_id=thread_id,
-        text=text,
-        plan=agent_result.get("plan"),
-        suggestions=_suggestions,
+        response=raw_llm_response,
+        prompt_suggestion=prompt_list,
+        travel_data_objects=travel_data_objects
     )
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8006)

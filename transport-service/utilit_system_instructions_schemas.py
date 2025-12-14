@@ -1,45 +1,59 @@
+# utilit_system_instructions_schemas.py
+
+from __future__ import annotations
+
 from pydantic import BaseModel, Field, model_validator
-from typing import List, Optional, Union, Dict, Any
+from typing import List, Optional, Dict, Any
 from datetime import date
 
-# -----------------------------
-# Existing: Travel plan (full flow)
-# -----------------------------
+
+# ------------------------------------------------------------------------------
+# Travel plan (full flow) — used by /manage_day_wise_itinerary and internally
+# ------------------------------------------------------------------------------
 class TravelPlanRequest(BaseModel):
+    """
+    Full request shape your transport-service expects for both first-time and
+    update flows. Field names match your existing code exactly (including the
+    legacy typos accomodations/dinning/flightis for backward compatibility).
+    """
     user_id: str
 
-    # NOTE: used by /manage_day_wise_itinerary and /plan_from_candidates
-    #       Must be a list (the code passes [origin]) – keep Optional for flexibility.
+    # NOTE: code passes [origin]; keep Optional[List[str]] for flexibility
     starting_location: Optional[List[str]] = Field(default=None)
 
-    # Full hierarchy that utilities expect (countries → regions → cities → experiences).
-    # Keep it flexible to avoid strict validation errors.
+    # Full hierarchy (countries → regions → cities → experiences)
     experiences: List[Dict[str, Any]]
 
-    # Optional extras we pass through to LLMs/tools
+    # Pass-through hints to LLM/tools
     considerations: Optional[List[str]] = None
 
-    # These three are in your code with the same (typo’d) names; keep for compatibility
+    # Legacy fields kept for compatibility
     accomodations: Optional[Any] = None
     dinning: Optional[Any] = None
     flightis: Optional[Any] = None
 
-    # Update payloads (all optional and pass-through)
+    # Country-level updates
     itinerary_country_updates: Optional[Dict[str, Any]] = None
     new_countries_add: Optional[Dict[str, Any]] = None
     countries_remove: Optional[Dict[str, Any]] = None
 
+    # Region-level updates
     itinerary_region_updates: Optional[Dict[str, Any]] = None
     new_regions_add_by_country: Optional[Dict[str, Any]] = None
     regions_remove_by_country: Optional[Dict[str, Any]] = None
 
+    # City-level updates
     itinerary_city_updates: Optional[Dict[str, Any]] = None
     new_cities_add_by_region: Optional[Dict[str, Any]] = None
     cities_remove_by_region: Optional[Dict[str, Any]] = None
 
+    # Experience-level updates
     itinerary_experience_updates: Optional[Dict[str, Any]] = None
     new_experiences_by_city: Optional[Dict[str, str]] = None
     remove_experiences_by_city: Optional[Dict[str, str]] = None
+
+    # Be permissive with extra keys coming from upstream callers
+    model_config = {"extra": "allow"}
 
 
 class TravelPlanResponse(BaseModel):
@@ -51,40 +65,78 @@ class TravelPlanResponse(BaseModel):
     ideal_route_object: Optional[Dict[str, Any]] = None
 
 
-# -----------------------------
-# NEW: Candidates flow (travel-planner → transport)
-# -----------------------------
+# ------------------------------------------------------------------------------
+# Candidates flow (travel-planner → transport) — used by /plan_from_candidates
+# ------------------------------------------------------------------------------
 class DateRange(BaseModel):
-    start_date: str
-    end_date: str
+    # Strings so we can accept both ISO dates and already-formatted values
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+
+    model_config = {"extra": "allow"}
 
 
 class CandidatePlanRequest(BaseModel):
+    """
+    Payload your travel-planner sends to transport for the new ‘candidates’
+    endpoint. Highly flexible: candidates can be dict or list; we accept
+    optional wrappers (prefs, budget, pax, origin, city).
+    """
     user_id: str
     city: Optional[str] = None
 
-    # Travel-planner payload sent to transport (flexible dict or list)
+    # Travel-planner payload (flexible)
     candidates: Any
 
-    # Optional wrapper metadata coming from planner
+    # Optional wrappers/metadata
     date_range: Optional[DateRange] = None
     prefs: Optional[Dict[str, Any]] = None
     budget: Optional[float] = None
     pax: Optional[int] = None
 
-    # Optional; we still accept it here so planner can send it directly.
-    # /plan_from_candidates also falls back to prefs["origin"] or city.
+    # If provided, overrides prefs["origin"] and city fallback
     origin: Optional[str] = None
+
+    # -----------------------------
+    # NEW: Multi-city support (additive)
+    # -----------------------------
+    class CandidateSegment(BaseModel):
+        city: str
+        start_date: date
+        end_date: date
+        sightseeing: List[Dict[str, Any]] = Field(default_factory=list)
+        dining: List[Dict[str, Any]] = Field(default_factory=list)
+
+        model_config = {"extra": "allow"}
+
+    # Preferred path for multi-city; kept optional so legacy stays intact
+    segments: List[CandidateSegment] = Field(default_factory=list)
+
+    model_config = {"extra": "allow"}
+
+    @model_validator(mode="after")
+    def _validate_either_multi_or_legacy(self):
+        has_multi = bool(self.segments)
+        has_legacy = bool(self.city and self.candidates is not None)
+        if not (has_multi or has_legacy):
+            raise ValueError(
+                "Provide either segments[] (multi-city) OR city+candidates (legacy)."
+            )
+        return self
 
 
 class CandidatePlanResponse(BaseModel):
     user_id: str
-    # Day-wise blocks merged across cities (the main thing clients consume)
+    # Day-wise blocks merged across cities (primary consumer output)
     raw_day_wise: Dict[str, Any]
     summarized_day_wise: Optional[str] = None
-    # Useful for debugging/UX when you want to show per-city detail
+    # Optional per-city details for debugging/UX
     per_city_raw: Optional[Dict[str, Dict[str, Any]]] = None
 
+
+# ------------------------------------------------------------------------------
+# System instructions (strings) used by utilities / LLM calls
+# ------------------------------------------------------------------------------
 
 TIME_ALLOCATION_SYSTEM_INSTRUCTIONS = """
 You are an expert travel itinerary day allocator. 
@@ -152,7 +204,6 @@ Example when only sequential days are available:
     "departure": "Day 13 morning"
   }
 }
-
 """
 
 TIME_ALLOCATION_UPDATE_SYSTEM_INSTRUCTIONS = """
@@ -189,7 +240,7 @@ You will receive:
   - If new experiences require more/less time, adjust `days_to_spend`.
 - Keep the unaffected cities and allocations the same as in `current_city_day_allocation`.
 - The order of cities visited must follow the sequence described in `itinerary_summary`.**
-- Always output **valid JSON only**, with no extra commentary or explanation.
+- Always return **valid JSON only**, with no extra commentary or explanation.
 
 ### Output Format
 Same as creation version.
@@ -367,7 +418,6 @@ Return a **JSON object** of the form:
   }
 }
 """
-
 INITIAL_PLAN_SYSTEM_INSTRUCTIONS = """
 You are a travel itinerary optimizer. Given a set of inputs, produce an optimized travel sequence minimizing long-haul flights and backtracking. 
 
@@ -1372,12 +1422,11 @@ Update the **current itinerary** to incorporate the updates. Return the new itin
 - "from_city_id": The unique identifier of the from_city, retrieved from ids_map. Can be city, town.
 - "to_city": Full format "City, Region/Province, Country". The destination city of this travel step.
 - "to_city_id": The unique identifier of the to_city, retrieved from ids_map. Can be city, town.
-- "locations_names": A natural language description of all relevant locations involved in this route (e.g., airport, station, port, terminal), including codes if provided (e.g., "Charles de Gaulle Airport (CDG)")
+- "locations_names": A natural language description of all relevant locations involved in this route (e.g., airport, station, port, terminal), including codes if provided (e.g., "Charles de Gaulle Airport (CDG)"))
 - "mode_of_transport": The method of transport
 - "duration": duration details
 - "route_details": Transport Infrastructure & Route contextual details
 - "justification": Summarize rationale behind the movement (border crossing, cheap transit, logical next stop, etc.)
-
 
 
 ## INTERNATIONAL INTERCONTINENTAL TRANSPORTS(FLIGHTS , CRUISE):
