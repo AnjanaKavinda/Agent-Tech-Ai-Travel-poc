@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
-import json
 import os
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -60,9 +59,6 @@ class ChatInput(BaseModel):
     thread_id: Optional[str] = None  # optional, we’ll generate if missing
 
 
-# What the route returns is a plain dict (no response_model) to avoid Py3.14+pydantic quirks
-
-
 # -----------------------------
 # Orchestrator fallback
 # -----------------------------
@@ -74,7 +70,6 @@ except Exception:
         today = _dt.date.today()
         depart = today + _dt.timedelta(days=7)
         ret = depart + _dt.timedelta(days=3)
-        # try planner once
         try:
             plan = await planner_call(
                 {
@@ -102,10 +97,11 @@ try:
         call_get_updated_state,
         save_conversation_thread_to_db,
         fetch_conversation_thread_from_db,
+        search_memory_fun,
+        add_to_memory_fun,
     )
 except Exception:
     async def call_get_updated_state(**kw):
-        # minimal passthrough
         return kw
 
     def save_conversation_thread_to_db(**kw):
@@ -113,6 +109,12 @@ except Exception:
 
     def fetch_conversation_thread_from_db(user_id, thread_id):
         return None
+
+    async def search_memory_fun(queries, user_id, thread_id, top_k=8):
+        return {"results": []}
+
+    async def add_to_memory_fun(model_response, user_response, user_id, thread_id, meta=None):
+        return {"status": "skipped"}
 
 
 # -----------------------------
@@ -160,12 +162,16 @@ from repo import upsert_conversation, insert_message
 # Config
 # -----------------------------
 SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
+
 PLANNER_URL = os.getenv("PLANNER_URL", "http://localhost:8005")
 planner_client = ServiceClient(
     PLANNER_URL, default_headers={"X-Service-Auth": SERVICE_TOKEN}
 )
 
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
+
+ENABLE_MEMORY = (os.getenv("ENABLE_MEMORY", "true").lower() == "true")
+MEMORY_TOP_K = int(os.getenv("MEMORY_TOP_K", "8"))
 
 # -----------------------------
 # In-memory session state
@@ -212,20 +218,48 @@ def _merge_structured_fields(
     return out
 
 
+def _format_memory_context(memory_rows: List[Dict[str, Any]], max_chars: int = 2200) -> str:
+    """
+    Turn vector-search hits into a compact text block the agent can consume.
+    Keeps it small to avoid token bloat.
+    """
+    if not memory_rows:
+        return ""
+
+    lines: List[str] = []
+    for r in memory_rows:
+        role = (r.get("role") or "unknown").strip()
+        txt = (r.get("text") or "").strip()
+        score = r.get("score")
+        if not txt:
+            continue
+        # keep each hit short
+        if len(txt) > 280:
+            txt = txt[:280] + "…"
+        if isinstance(score, (int, float)):
+            lines.append(f"- [{role}] (score={score:.3f}) {txt}")
+        else:
+            lines.append(f"- [{role}] {txt}")
+
+    block = "Relevant memory (semantic search):\n" + "\n".join(lines)
+    if len(block) > max_chars:
+        block = block[:max_chars] + "…"
+    return block
+
+
 # -----------------------------
 # FastAPI app (with lifespan)
 # -----------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure schema once at startup
     try:
         await ensure_schema()
     except Exception as e:
         print("startup ensure_schema error:", e)
-    yield  # shutdown section unused
+    yield
 
 
-app = FastAPI(title="chat-service", version="3.0.0", docs_url="/docs", lifespan=lifespan)
+app = FastAPI(title="chat-service", version="3.1.0", docs_url="/docs", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -233,7 +267,7 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/message")  # no response_model to avoid Pydantic/3.14 issues
+@app.post("/message")
 async def message(
     payload: ChatInput,
     authorization: Optional[str] = Header(default=None),
@@ -283,6 +317,18 @@ async def message(
     except Exception as e:
         print("chat db error (user msg):", e)
 
+    # ---- Pull semantic memory BEFORE invoking agent
+    memory_results: List[Dict[str, Any]] = []
+    memory_context_text: str = ""
+    if ENABLE_MEMORY:
+        try:
+            mem = await search_memory_fun([payload.message], user_id, thread_id, top_k=MEMORY_TOP_K)
+            memory_results = (mem or {}).get("results", []) or []
+            memory_context_text = _format_memory_context(memory_results)
+        except Exception:
+            memory_results = []
+            memory_context_text = ""
+
     # ---- Define planner call wrapper
     async def _planner_call(planner_payload: Dict[str, Any]) -> Dict[str, Any]:
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
@@ -296,7 +342,9 @@ async def message(
         "current_thread_id": thread_id,
         "user_config": session_states[user_id]["user_config"],
         "history": session_states[user_id]["conversation_thread_history"],
-        # Add anything else your graph expects here
+        # memory payload (structured + compact text)
+        "memory_context": memory_results,
+        "memory_context_text": memory_context_text,
     }
 
     # ---- Invoke agent
@@ -316,7 +364,6 @@ async def message(
             plan = await _planner_call(agent_result["planner_request"])
             agent_result["plan"] = plan
         except Exception:
-            # leave plan absent if downstream fails
             pass
 
     # Compose assistant text
@@ -344,6 +391,19 @@ async def message(
     except Exception as e:
         print("chat db error (assistant msg):", e)
 
+    # ---- Store this turn into Memory DB (async best-effort)
+    if ENABLE_MEMORY:
+        try:
+            await add_to_memory_fun(
+                model_response=text,
+                user_response=payload.message,
+                user_id=user_id,
+                thread_id=thread_id,
+                meta={"source": "chat-service", "idempotency_key": idempotency_key or ""},
+            )
+        except Exception:
+            pass
+
     # Shape response (plain dict)
     _meta = agent_result.get("meta", {}) or {}
     _suggestions = agent_result.get("suggestions", []) or []
@@ -353,7 +413,12 @@ async def message(
         "response": text,
         "prompt_suggestion": (_suggestions[0] if _suggestions else ""),
         "travel_data_objects": _objs,
-        "meta": _meta,
+        "meta": {
+            **_meta,
+            # optional: expose whether memory was used (helpful for debugging)
+            "memory_used": bool(memory_results),
+            "memory_hits": len(memory_results),
+        },
         # back-compat
         "user_id": user_id,
         "thread_id": thread_id,
@@ -365,5 +430,4 @@ async def message(
 
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run(app, host="0.0.0.0", port=8006)

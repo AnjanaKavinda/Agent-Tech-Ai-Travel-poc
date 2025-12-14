@@ -1,4 +1,5 @@
 # utilities.py
+from __future__ import annotations
 
 from utilit_system_instructions_schemas import *
 import json
@@ -8,6 +9,12 @@ import asyncio
 import aiohttp
 import re
 from typing import Dict, Any, List, Optional
+
+from typing import Dict, Any, List, Tuple, Optional
+from copy import deepcopy
+import logging
+
+import httpx
 
 RPM = 5  # llm provider allowed requests per minute. you can also reduce this if the TPM limit is reaching
 
@@ -1451,74 +1458,145 @@ def remove_id_keys(itinerary_dict):
 # -----------------------------
 # Dining helper
 # -----------------------------
+logger = logging.getLogger("transport-service")
+
+
+def _to_float(v: Any) -> Optional[float]:
+    try:
+        if v is None:
+            return None
+        return float(v)
+    except Exception:
+        return None
+
+
+def _extract_exp_coords(exp: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    """
+    Supports:
+      - location_latitude / location_longitude
+      - lat/lng
+      - latitude/longitude
+      - coordinates: [lat, lng]
+    """
+    lat = _to_float(exp.get("location_latitude") or exp.get("lat") or exp.get("latitude"))
+    lng = _to_float(exp.get("location_longitude") or exp.get("lng") or exp.get("lon") or exp.get("longitude"))
+
+    if lat is not None and lng is not None:
+        return (lat, lng)
+
+    coords = exp.get("coordinates")
+    if isinstance(coords, (list, tuple)) and len(coords) == 2:
+        lat2 = _to_float(coords[0])
+        lng2 = _to_float(coords[1])
+        if lat2 is not None and lng2 is not None:
+            return (lat2, lng2)
+
+    return None
+
+
+def _day_centroid(day_obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    """
+    Compute centroid using all experience coordinates in the day blocks.
+    Returns None if no usable coordinates found.
+    """
+    pts: List[Tuple[float, float]] = []
+
+    for blk in (day_obj.get("blocks") or []):
+        for exp in (blk.get("experiences") or []):
+            coords = _extract_exp_coords(exp)
+            if coords:
+                pts.append(coords)
+
+    if not pts:
+        return None
+
+    lat_avg = sum(p[0] for p in pts) / len(pts)
+    lng_avg = sum(p[1] for p in pts) / len(pts)
+    return (lat_avg, lng_avg)
+
+
 async def enrich_itinerary_with_closest_restaurants(
-    day_wise: Dict[str, Any],
+    itinerary: Dict[str, Any],
     dining_service_base_url: str,
+    limit: int = 6,
 ) -> Dict[str, Any]:
     """
-    For each day in the day-wise itinerary, attach a `closest_restaurants` list.
-
-    - Uses `city_id` from blocks (added earlier by add_location_ids_to_blocks).
-    - Calls the dining service once per city_id and reuses the result across days.
-    - Does not modify any other existing keys/structure.
+    Adds day['closest_restaurants'] using DINING service results based on that day's centroid.
+    If a day has no coordinate data, removes closest_restaurants for that day (no reuse).
     """
-    if not day_wise or not dining_service_base_url:
-        return day_wise
+    if not itinerary:
+        return itinerary
 
-    dining_service_base_url = dining_service_base_url.rstrip("/")
+    base = dining_service_base_url.rstrip("/")
 
-    # 1) Collect unique city_ids across all days
-    city_ids: set[str] = set()
-    for day_data in day_wise.values():
-        for block in day_data.get("blocks", []):
-            cid = block.get("city_id")
-            if cid:
-                city_ids.add(cid)
+    async with httpx.AsyncClient(timeout=12) as client:
+        for day_key, day in itinerary.items():
+            centroid = _day_centroid(day)
 
-    if not city_ids:
-        # No city context → still add empty closest_restaurants per day for consistency
-        for day_key, day_data in day_wise.items():
-            day_data.setdefault("closest_restaurants", [])
-        return day_wise
+            # IMPORTANT: if we can't compute coords for THIS day, don't reuse old data
+            if not centroid:
+                if "closest_restaurants" in day:
+                    day.pop("closest_restaurants", None)
+                logger.info("restaurants: %s -> no centroid (removed closest_restaurants)", day_key)
+                continue
 
-    # 2) Call dining-service once per city
-    city_to_restaurants: Dict[str, List[Dict[str, Any]]] = {}
+            lat, lng = centroid
 
-    async with aiohttp.ClientSession() as session:
-        tasks = []
-
-        async def fetch_for_city(cid: str):
-            # Adjust this path/query according to your dining-service API contract.
-            url = f"{dining_service_base_url}/restaurants/nearby"
             try:
-                async with session.get(url, params={"city_id": cid}) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        # Expecting a list like your example payload
-                        city_to_restaurants[cid] = data or []
-                    else:
-                        city_to_restaurants[cid] = []
-            except Exception:
-                city_to_restaurants[cid] = []
+                url = f"{base}/restaurants/nearby"
+                params = {"lat": lat, "lng": lng, "limit": limit}
 
-        for cid in city_ids:
-            tasks.append(fetch_for_city(cid))
+                logger.info("restaurants: %s -> calling %s params=%s", day_key, url, params)
 
-        if tasks:
-            await asyncio.gather(*tasks)
+                r = await client.get(url, params=params)
+                r.raise_for_status()
+                payload = r.json()
 
-    # 3) Attach closest_restaurants to each day (based on first city_id found in its blocks)
-    for day_key, day_data in day_wise.items():
-        day_city_id = None
-        for block in day_data.get("blocks", []):
-            cid = block.get("city_id")
-            if cid:
-                day_city_id = cid
-                break
+                # accept different response shapes
+                restaurants = payload.get("restaurants") or payload.get("data") or payload
 
-        if day_city_id:
-            day_data["closest_restaurants"] = city_to_restaurants.get(day_city_id, [])
-        else:
-            day_data.setdefault("closest_restaurants", [])
+                if isinstance(restaurants, list):
+                    day["closest_restaurants"] = deepcopy(restaurants)
+                else:
+                    day["closest_restaurants"] = []
 
-    return day_wise
+                logger.info(
+                    "restaurants: %s -> set %s restaurants (lat=%s lng=%s)",
+                    day_key,
+                    len(day["closest_restaurants"]),
+                    lat,
+                    lng,
+                )
+
+            except Exception as e:
+                logger.exception("restaurants: %s -> failed: %s", day_key, e)
+                day["closest_restaurants"] = []
+
+    return itinerary
+
+
+def _normalize_images(raw_imgs: Any, desired: int = 3) -> List[str]:
+    """
+    Normalize to exactly `desired` urls when possible:
+    - [] if nothing
+    - 1 url -> repeat to 3
+    - 2 urls -> add first to make 3
+    - >=3 -> take first 3
+    """
+    imgs: List[str] = []
+    if isinstance(raw_imgs, list):
+        imgs = [str(u).strip() for u in raw_imgs if isinstance(u, str) and str(u).strip()]
+    elif isinstance(raw_imgs, str) and raw_imgs.strip():
+        imgs = [raw_imgs.strip()]
+
+    if not imgs:
+        return []
+
+    if len(imgs) >= desired:
+        return imgs[:desired]
+
+    i = 0
+    while len(imgs) < desired:
+        imgs.append(imgs[i % len(imgs)])
+        i += 1
+    return imgs

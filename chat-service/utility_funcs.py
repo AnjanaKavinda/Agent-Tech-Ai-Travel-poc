@@ -6,8 +6,9 @@ load_dotenv()
 qry_key = os.getenv('qry')
 import aiohttp
 import json
-from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
-
+from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instruction
+import aiohttp
+from typing import Any, Dict, List
 from google.genai import types
 from google import genai
 client_qry = genai.Client(api_key=qry_key)
@@ -427,3 +428,43 @@ async def call_get_updated_state(user_id, user_config):
     return user_config, travel_data_objects
 
 
+
+MEMO_BASE_URL = os.getenv("MEMO_BASE_URL", "http://localhost:8009")
+MEMO_SERVICE_TOKEN = os.getenv("MEMO_SERVICE_TOKEN", "internal")
+
+async def add_to_memory_fun(model_response: str, user_response: str, user_id: str, thread_id: str, meta: Dict[str, Any] | None = None):
+    endpoint = f"{MEMO_BASE_URL}/add_to_memory"
+    payload = {
+        "model_response": model_response,
+        "user_response": user_response,
+        "user_id": user_id,
+        "thread_id": thread_id,
+        "meta": meta or {},
+    }
+    headers = {"X-Service-Auth": MEMO_SERVICE_TOKEN}
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.post(endpoint, json=payload, headers=headers) as response:
+                response.raise_for_status()
+                return await response.json()
+        except Exception as e:
+            return {"error": str(e)}
+
+async def search_memory_fun(queries: List[str], user_id: str, thread_id: str, top_k: int = 8):
+    endpoint = f"{MEMO_BASE_URL}/search_memory"
+    payload = {
+        "query": queries,
+        "user_id": user_id,
+        "thread_id": thread_id,
+        "top_k": top_k
+    }
+    headers = {"X-Service-Auth": MEMO_SERVICE_TOKEN}
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.post(endpoint, json=payload, headers=headers) as response:
+                response.raise_for_status()
+                return await response.json()
+        except Exception as e:
+            return {"error": str(e), "results": []}

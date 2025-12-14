@@ -1,6 +1,0 @@
-fastapi
-uvicorn[standard]
-google-genai
-mem0ai
-chromadb
-python-dotenv

@@ -1,10 +1,8 @@
-# transport-service/main.py
-
 from __future__ import annotations
 import os
 import asyncio
 import logging
-from typing import Dict, Any, List, DefaultDict
+from typing import Dict, Any, List, DefaultDict, Tuple
 from collections import defaultdict
 from datetime import datetime, date
 
@@ -38,6 +36,7 @@ from utilities import (
     update_ideal_num_of_days,
     generate_single_city_itinerary_via_llm,
     enrich_itinerary_with_closest_restaurants,
+    _normalize_images,
 )
 
 # ------------------------------------------------------------------------------
@@ -56,7 +55,7 @@ logger = logging.getLogger("transport-service")
 app = FastAPI(title="transport-service", version="v2-candidates-comprehensive")
 
 # ------------------------------------------------------------------------------
-# Error handlers (centralized, with consistent JSON payloads)
+# Error handlers
 # ------------------------------------------------------------------------------
 @app.exception_handler(HTTPException)
 async def http_exc_handler(_: Request, exc: HTTPException):
@@ -93,8 +92,9 @@ async def readyz() -> Dict[str, str]:
     return {"status": "ready"}
 
 # ------------------------------------------------------------------------------
-# Helpers: adapt travel-planner "candidates" → full experiences hierarchy
+# Helpers
 # ------------------------------------------------------------------------------
+
 def _avg_coord(pairs: List[List[float]]) -> List[float]:
     pts = [
         p for p in pairs
@@ -102,7 +102,7 @@ def _avg_coord(pairs: List[List[float]]) -> List[float]:
         and isinstance(p[0], (int, float)) and isinstance(p[1], (int, float))
     ]
     if not pts:
-        return [0.0, 0.0]  # NEVER return []
+        return [0.0, 0.0]
     lat = sum(p[0] for p in pts) / len(pts)
     lng = sum(p[1] for p in pts) / len(pts)
     return [lat, lng]
@@ -125,31 +125,169 @@ def _norm_coords(val: Any) -> List[float]:
 def _ensure_str(v: Any, fallback: str) -> str:
     return v.strip() if isinstance(v, str) and v.strip() else fallback
 
+def _ensure_ops_str(v: Any) -> str:
+    if v is None:
+        return "N/A"
+    if isinstance(v, str):
+        return v if v.strip() else "N/A"
+    # e.g. opening_hours is a dict in your payload
+    try:
+        import json
+        return json.dumps(v, ensure_ascii=False)
+    except Exception:
+        return "N/A"
+
+def _build_experience_detail_index(experiences_data: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    idx: Dict[str, Dict[str, Any]] = {}
+    try:
+        for country in experiences_data or []:
+            for region in (country.get("regions") or []):
+                for city in (region.get("cities") or []):
+                    for exp in (city.get("experiences") or []):
+                        exp_id = exp.get("id") or exp.get("experience_id")
+                        if not isinstance(exp_id, str) or not exp_id.strip():
+                            continue
+                        raw_imgs = exp.get("images") or exp.get("image_urls") or (exp.get("meta") or {}).get("images")
+                        imgs = _normalize_images(raw_imgs, desired=3)
+                        coords = _norm_coords(exp.get("coordinates")) or _norm_coords(exp.get("location"))
+                        if not coords:
+                            # also accept your fields if present
+                            lat = exp.get("location_latitude") or exp.get("lat") or exp.get("latitude")
+                            lng = exp.get("location_longitude") or exp.get("lng") or exp.get("lon") or exp.get("longitude")
+                            if lat is not None and lng is not None:
+                                coords = _norm_coords([lat, lng])
+
+                        idx[exp_id] = {
+                            "experience_id": exp_id,
+                            "name": exp.get("name") or exp.get("title") or "Experience",
+                            "images": imgs,
+                            "coordinates": coords,
+                            "city_id": city.get("id"),
+                            "region_id": region.get("id"),
+                            "country_id": country.get("id"),
+                        }
+    except Exception:
+        pass
+    return idx
+
+
+def _hydrate_itinerary_experience_objects(
+    day_wise: Dict[str, Any],
+    exp_idx: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not day_wise or not exp_idx:
+        return day_wise
+
+    for _, day in (day_wise or {}).items():
+        for blk in (day.get("blocks") or []):
+            # If blocks already contain experiences list, just normalize images if any
+            if isinstance(blk.get("experiences"), list) and blk["experiences"]:
+                for exp in blk["experiences"]:
+                    if exp.get("images"):
+                        exp["images"] = _normalize_images(exp.get("images"), desired=3)
+                    else:
+                        eid = exp.get("experience_id") or exp.get("id")
+                        if isinstance(eid, str) and eid in exp_idx:
+                            exp["images"] = exp_idx[eid].get("images") or []
+                continue
+
+            # Otherwise, build from experiences_time_allocation keys
+            alloc = blk.get("experiences_time_allocation") or {}
+            if not isinstance(alloc, dict) or not alloc:
+                blk["experiences"] = []
+                continue
+
+            built: List[Dict[str, Any]] = []
+            for eid in alloc.keys():
+                if not isinstance(eid, str):
+                    continue
+                info = exp_idx.get(eid)
+                if not info:
+                    built.append({"experience_id": eid, "name": "Experience", "images": []})
+                    continue
+                built.append({
+                    "experience_id": eid,
+                    "name": info.get("name") or "Experience",
+                    "images": info.get("images") or [],
+                    "coordinates": info.get("coordinates") or [],
+                })
+
+            blk["experiences"] = built
+
+    return day_wise
+
+# ------------------------------------------------------------------------------
+# Existing image index helpers (kept) + slightly safer on id key
+# ------------------------------------------------------------------------------
+def _build_experience_images_index(experiences_data: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    idx: Dict[str, List[str]] = {}
+    try:
+        for country in experiences_data or []:
+            for region in (country.get("regions") or []):
+                for city in (region.get("cities") or []):
+                    for exp in (city.get("experiences") or []):
+                        exp_id = exp.get("id") or exp.get("experience_id")
+                        if not isinstance(exp_id, str) or not exp_id.strip():
+                            continue
+                        raw_imgs = exp.get("images") or exp.get("image_urls") or (exp.get("meta") or {}).get("images")
+                        imgs = _normalize_images(raw_imgs, desired=3)
+                        if imgs:
+                            idx[exp_id] = imgs
+    except Exception:
+        pass
+    return idx
+
+def _hydrate_itinerary_images(day_wise: Dict[str, Any], exp_img_idx: Dict[str, List[str]]) -> Dict[str, Any]:
+    if not day_wise or not exp_img_idx:
+        return day_wise
+
+    for _, day in (day_wise or {}).items():
+        for blk in (day.get("blocks") or []):
+            for exp in (blk.get("experiences") or []):
+                exp_id = exp.get("experience_id") or exp.get("id")
+                if not isinstance(exp_id, str) or not exp_id.strip():
+                    continue
+
+                if exp.get("images"):
+                    exp["images"] = _normalize_images(exp.get("images"), desired=3)
+                    continue
+
+                imgs = exp_img_idx.get(exp_id)
+                if imgs:
+                    exp["images"] = imgs
+
+    return day_wise
+
+
 def _experiences_from_candidates(
     city: str,
     candidates: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
-    """
-    Build the nested structure (countries → regions → cities → experiences).
-    Always set a city centroid and backfill missing exp coordinates with it.
-    Additionally: preserve `images` from candidate items when present.
-    """
     items: List[Dict[str, Any]] = []
 
     if isinstance(candidates, dict):
-        for key in ("items", "sights", "sightseeing", "dining", "poi", "by_day", "grouped"):
-            if key in candidates:
-                val = candidates[key]
-                if key == "grouped" and isinstance(val, dict):
-                    for sub in ("sights", "sightseeing", "dining"):
-                        if sub in val and isinstance(val[sub], list):
-                            items.extend(val[sub])
-                elif key == "by_day" and isinstance(val, list):
-                    for day in val:
-                        if isinstance(day, list):
-                            items.extend(day)
-                elif isinstance(val, list):
-                    items.extend(val)
+
+        for key in (
+            "experiences",
+            "items", "sights", "sightseeing", "dining", "poi",
+            "by_day", "grouped", "results"
+        ):
+            if key not in candidates:
+                continue
+            val = candidates[key]
+
+            if key == "grouped" and isinstance(val, dict):
+                for sub in ("experiences", "sights", "sightseeing", "dining"):
+                    if sub in val and isinstance(val[sub], list):
+                        items.extend(val[sub])
+
+            elif key == "by_day" and isinstance(val, list):
+                for day in val:
+                    if isinstance(day, list):
+                        items.extend(day)
+
+            elif isinstance(val, list):
+                items.extend(val)
 
     if not items and isinstance(candidates, list):
         items = candidates
@@ -186,41 +324,32 @@ def _experiences_from_candidates(
         if coords:
             city_entry["_pts"].append(coords)
 
-        # ---- experience fields ----
         exp_id = (
-            it.get("id")
-            or it.get("experience_id")
+            it.get("experience_id")
+            or it.get("id")
             or it.get("code")
             or f"exp_{len(city_entry['experiences'])+1}"
         )
         exp_name = it.get("name") or it.get("title") or "Experience"
+
         desc = (
             it.get("description")
             or it.get("summary")
-            or (it.get("meta", {}) or {}).get("raw", {}).get("description")
             or ""
         )
-        ops = (
+
+        ops = _ensure_ops_str(
             it.get("operation_hours")
             or it.get("opening_hours")
             or it.get("hours")
-            or (it.get("meta", {}) or {}).get("raw", {}).get("open_hours")
-            or "N/A"
         )
+
         time_bound = bool(it.get("time_bound", False))
         fixed_location = bool(it.get("fixed_location", True))
 
-        #  NEW: images list (if provided)
-        raw_imgs = (
-            it.get("images")
-            or it.get("image_urls")
-            or (it.get("meta", {}) or {}).get("images")
-        )
-        images: List[str] = []
-        if isinstance(raw_imgs, list):
-            images = [str(u) for u in raw_imgs if isinstance(u, str)]
-        elif isinstance(raw_imgs, str):
-            images = [raw_imgs]
+
+        raw_imgs = it.get("images") or it.get("image_urls")
+        images: List[str] = _normalize_images(raw_imgs, desired=3)
 
         city_entry["experiences"].append({
             "id": exp_id,
@@ -237,7 +366,7 @@ def _experiences_from_candidates(
         if isinstance(it, dict):
             _push(it)
 
-    # Set city centroid and backfill missing exp coords with it
+    # city centroid + backfill exp coords
     for c in city_buckets.values():
         c["coordinates"] = _avg_coord(c["_pts"])
         centroid = c["coordinates"] if c["coordinates"] else [0.0, 0.0]
@@ -247,7 +376,7 @@ def _experiences_from_candidates(
                 exp["coordinates"] = centroid
         c.pop("_pts", None)
 
-    countries: List[Dict[str, Any]] = [{
+    return [{
         "id": country_id,
         "name": "Trip Country",
         "regions": [{
@@ -256,7 +385,6 @@ def _experiences_from_candidates(
             "cities": list(city_buckets.values())
         }]
     }]
-    return countries
 
 def _fallback_city_order(experiences_data: List[Dict[str, Any]]) -> List[str]:
     order: List[str] = []
@@ -272,10 +400,6 @@ def _fallback_city_order(experiences_data: List[Dict[str, Any]]) -> List[str]:
     return order
 
 def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: str = "City") -> Dict[str, Any]:
-    """
-    If the LLM produced fewer than requested days, append simple leisure days so
-    the consumer always receives exactly `total_days`.
-    """
     try:
         current = len(day_wise or {})
         if total_days and current < total_days:
@@ -293,6 +417,7 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
                         "title": "Leisure morning",
                         "description": "Free time; explore at your own pace.",
                         "experiences_time_allocation": {},
+                        "experiences": [],
                         "reason": "Pad to requested total days.",
                         "country_id": "country_01",
                         "region_id": "region_01",
@@ -303,6 +428,7 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
                         "title": "Optional sightseeing",
                         "description": "Choose any site of interest or relax.",
                         "experiences_time_allocation": {},
+                        "experiences": [],
                         "reason": "Pad to requested total days.",
                         "country_id": "country_01",
                         "region_id": "region_01",
@@ -313,6 +439,7 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
                         "title": "Dinner & wind down",
                         "description": "Enjoy dinner and plan the next day.",
                         "experiences_time_allocation": {},
+                        "experiences": [],
                         "reason": "Pad to requested total days.",
                         "country_id": "country_01",
                         "region_id": "region_01",
@@ -324,7 +451,7 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
     return day_wise
 
 # ------------------------------------------------------------------------------
-# Day-count helpers (robust to date or str)
+# Day-count helpers
 # ------------------------------------------------------------------------------
 def _to_date(x) -> date | None:
     if isinstance(x, date):
@@ -340,20 +467,14 @@ def _to_date(x) -> date | None:
     return None
 
 def _compute_requested_total_days(req) -> int | None:
-    """
-    Compute total days from req.date_range (dict OR object with .start_date/.end_date),
-    or fall back to prefs.{trip_days,total_days,days}. Returns None if not computable.
-    """
     dr = getattr(req, "date_range", None)
     sd = ed = None
 
     if dr:
-        # dict-like
         if isinstance(dr, dict):
             sd = _to_date(dr.get("start_date"))
             ed = _to_date(dr.get("end_date"))
         else:
-            # Pydantic model or any object with attrs
             try:
                 sd = _to_date(getattr(dr, "start_date", None))
                 ed = _to_date(getattr(dr, "end_date", None))
@@ -365,8 +486,6 @@ def _compute_requested_total_days(req) -> int | None:
         if days > 0:
             logger.info("computed requested_total_days from date_range: %s (start=%s end=%s)", days, sd, ed)
             return days
-    else:
-        logger.info("date_range not usable for day count (type=%s value=%s)", type(dr).__name__, dr)
 
     if isinstance(req.prefs, dict):
         for k in ("trip_days", "total_days", "days"):
@@ -383,7 +502,7 @@ def _compute_requested_total_days(req) -> int | None:
     return None
 
 # ------------------------------------------------------------------------------
-# Core — factored to call from two endpoints
+# Core — factored to call from endpoints
 # ------------------------------------------------------------------------------
 async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelPlanResponse:
     user_id = request.user_id
@@ -472,7 +591,6 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
 
         else:
             last_high_level_itinerary = user_state["high_level_itinerary"]
-            last_city_order = user_state["city_order"]
             last_route_optz = user_state["route_optz"]
             last_city_level_itinerary = user_state["city_level_itinerary"]
             last_city_days = user_state["city_days"]
@@ -540,7 +658,6 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
                 new_cities_order = _fallback_city_order(new_experiences_data)
 
             route_optz_reslt = sanitize_route_data(route_optz_reslt)
-
             if route_optz_reslt:
                 route_optz_reslt = {k: v for k, v in route_optz_reslt.items() if k in new_cities_order}
 
@@ -587,11 +704,10 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             user_state["city_days"] = new_city_days
             user_state["exp_object"] = new_experiences_data
 
-        # mark not first time anymore
         user_state["firsttime"] = False
         _global_user_states[user_id] = user_state
 
-        #  NEW: enrich each day with closest_restaurants from dining-service
+        # enrich restaurants
         dining_service_base_url = os.getenv("DINING_SERVICE_URL")
         if dining_service_base_url:
             try:
@@ -601,6 +717,20 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
                 )
             except Exception as e:
                 logger.exception("failed to enrich itinerary with closest_restaurants: %s", e)
+
+
+        try:
+            exp_object = user_state.get("exp_object") or []
+            exp_img_idx = _build_experience_images_index(exp_object)
+            exp_detail_idx = _build_experience_detail_index(exp_object)
+
+            # 1) create block.experiences from experiences_time_allocation
+            final_itinerary = _hydrate_itinerary_experience_objects(final_itinerary, exp_detail_idx)
+            # 2) normalize / fill images
+            final_itinerary = _hydrate_itinerary_images(final_itinerary, exp_img_idx)
+
+        except Exception as e:
+            logger.exception("failed to hydrate itinerary experience objects/images: %s", e)
 
         logger.info(
             "itinerary built: user=%s days=%s",
@@ -625,7 +755,6 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
     summary="Comprehensive plan (route-optimized) from travel-planner candidates payload",
 )
 async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
-    print(req,"print req body-------------")
     origin = req.origin or (req.prefs or {}).get("origin") or req.city
     if not origin:
         raise HTTPException(status_code=422, detail="origin (starting_location) is required")
@@ -634,37 +763,17 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
     if not req.candidates:
         raise HTTPException(status_code=422, detail="candidates are required")
 
-    # Compute requested total days (robust to dict OR Pydantic object; fallback to prefs)
     requested_total_days = _compute_requested_total_days(req)
-    print(requested_total_days,"requested_total_days-------------")
-    logger.info("requested_total_days=%s (type=%s)", requested_total_days, type(requested_total_days).__name__)
 
-    # Capture start/end as strings for considerations/logging (robust to dict or object)
-    dr = getattr(req, "date_range", None)
-    start_date_str = end_date_str = None
-    if dr:
-        if isinstance(dr, dict):
-            _sd = _to_date(dr.get("start_date"))
-            _ed = _to_date(dr.get("end_date"))
-        else:
-            _sd = _to_date(getattr(dr, "start_date", None))
-            _ed = _to_date(getattr(dr, "end_date", None))
-        start_date_str = _sd.isoformat() if _sd else None
-        end_date_str = _ed.isoformat() if _ed else None
 
-    # Build experiences from candidates
     experiences = _experiences_from_candidates(req.city or "Trip City", req.candidates)
 
-    # Build considerations (include computed constraints)
     considerations: List[str] = []
     if isinstance(req.prefs, dict):
         for k, v in req.prefs.items():
             considerations.append(f"{k}: {v}")
     if requested_total_days:
         considerations.append(f"requested_total_days: {requested_total_days}")
-    if start_date_str and end_date_str:
-        considerations.append(f"requested_date_range: {start_date_str} to {end_date_str}")
-        considerations.append("strictly_allocate_days_to_fill_total: true")
 
     travel_req = TravelPlanRequest(
         user_id=req.user_id,
@@ -688,27 +797,26 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
         remove_experiences_by_city=None,
     )
 
-    logger.info(
-        "plan_from_candidates: user=%s city=%s requested_days=%s start=%s end=%s",
-        req.user_id, req.city, requested_total_days, start_date_str, end_date_str
-    )
-
     resp = await _manage_day_wise_itinerary_core(travel_req)
 
-    # Hard guard: if LLM allocated fewer days, pad to total days
+    # pad if needed
     if requested_total_days:
-        # resp.raw_day_wise is mapping: "Day 1" → {...}
         padded = _pad_to_total_days(dict(resp.raw_day_wise or {}), requested_total_days, req.city or "City")
         resp.raw_day_wise = padded
-        logger.info(
-            "post-pad: user=%s final_days=%s (requested=%s)",
-            req.user_id, len(resp.raw_day_wise or {}), requested_total_days
-        )
+
+
+        try:
+            exp_img_idx = _build_experience_images_index(experiences or [])
+            exp_detail_idx = _build_experience_detail_index(experiences or [])
+            resp.raw_day_wise = _hydrate_itinerary_experience_objects(resp.raw_day_wise, exp_detail_idx)
+            resp.raw_day_wise = _hydrate_itinerary_images(resp.raw_day_wise, exp_img_idx)
+        except Exception as e:
+            logger.exception("failed to hydrate after padding: %s", e)
 
     return resp
 
 # ------------------------------------------------------------------------------
-# ORIGINAL endpoint (unchanged)
+# ORIGINAL endpoint
 # ------------------------------------------------------------------------------
 @app.post(
     "/manage_day_wise_itinerary",
