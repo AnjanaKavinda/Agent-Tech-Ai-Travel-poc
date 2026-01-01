@@ -183,9 +183,16 @@ def get_user_plan_itinerary_status(config: RunnableConfig):
     for deciding if the Experience Agent or Itinerary Agent can be used.
     """
 
-    config = config["configurable"]
-    travelplan = config['experiences'] # raw experiences object is the travelplan
-    itinerary = config['itinerary']
+    try:
+        config = config["configurable"]
+        travelplan = config.get('experiences', None)  # raw experiences object is the travelplan
+        itinerary = config.get('itinerary', None)
+    except (KeyError, TypeError) as e:
+        # If config structure is unexpected, assume no plan exists
+        return (
+            "User currently do not have a Travel Plan. "
+            "A new Travel Plan can be created, but an Itinerary cannot be created until the Travel Plan exists."
+        )
 
     #print(" [called]  plan itinerary status ")
     # Case 1: No travel plan at all

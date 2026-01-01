@@ -1,6 +1,8 @@
 from __future__ import annotations
 import os, json, asyncio, logging
+from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any, Tuple
+from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException
 from redis import asyncio as redis_async
@@ -41,7 +43,77 @@ RETRY_BACKOFF_SEC = float(os.getenv("RETRY_BACKOFF_SEC", "0.6"))
 # ----------------------------
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("dining-service")
-app = FastAPI(title="dining-service", version="1.0.2", root_path=ROOT_PATH)
+
+# Log configuration on startup
+logger.info(f"Configuration loaded - REDIS_URL: {REDIS_URL}")
+logger.info(f"Working directory: {os.getcwd()}")
+logger.info(f"ROOT_PATH: {ROOT_PATH}, APP_PORT: {APP_PORT}")
+
+# ----------------------------
+# Redis
+# ----------------------------
+_redis: Optional[redis_async.Redis] = None
+_redis_connection_attempted: bool = False
+_redis_available: bool = False
+
+async def _get_redis() -> Optional[redis_async.Redis]:
+    global _redis, _redis_available, _redis_connection_attempted
+    
+    if not REDIS_URL:
+        logger.info("REDIS_URL not configured. Service will run without caching.")
+        return None
+    
+    # If connection already failed, don't retry every time
+    if _redis_connection_attempted and not _redis_available:
+        return None
+    
+    if _redis is None and not _redis_connection_attempted:
+        _redis_connection_attempted = True
+        try:
+            logger.info(f"Attempting to connect to Redis at: {REDIS_URL}")
+            _redis = redis_async.from_url(REDIS_URL, decode_responses=True)
+            # Test the connection
+            await _redis.ping()
+            _redis_available = True
+            logger.info(f"✓ Redis connection successful: {REDIS_URL}")
+        except Exception as e:
+            logger.warning(f"✗ Redis connection failed: {type(e).__name__}: {e}")
+            logger.warning("Service will continue without caching.")
+            _redis_available = False
+            _redis = None
+    
+    return _redis
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # startup
+    logger.info("dining-service startup")
+    
+    # Try to initialize Redis connection
+    global _redis_available
+    try:
+        await _get_redis()
+    except Exception as e:
+        logger.warning(f"Redis initialization error: {type(e).__name__}: {e}")
+        logger.warning("Service will continue without caching.")
+        _redis_available = False
+    
+    yield
+    
+    # shutdown
+    logger.info("dining-service shutdown")
+    global _redis
+    if _redis:
+        try:
+            await _redis.aclose()  # Use aclose() instead of close()
+            logger.info("Redis connection closed")
+        except Exception as e:
+            logger.warning(f"Error closing redis: {e}")
+        finally:
+            _redis = None
+            _redis_available = False
+
+app = FastAPI(title="dining-service", version="1.0.2", root_path=ROOT_PATH, lifespan=lifespan)
 
 # ----------------------------
 # Utilities
@@ -70,6 +142,55 @@ def _weekday_text_to_openhours(weekday_text: List[str]) -> OpenHours:
             out[day.strip()] = hours.strip()
     return OpenHours(**{mapping[k.lower()]: v for k, v in out.items() if k.lower() in mapping})
 
+def _calculate_meal_recommendations(in_date, out_date) -> Dict[str, int]:
+    """
+    Calculate the appropriate number of restaurant recommendations per meal type
+    based on the duration of stay.
+    
+    Logic:
+    - Short stays (1 day): 2-3 options per meal (people might eat out once or twice)
+    - Medium stays (2-3 days): 3-5 options per meal (variety without overwhelming)
+    - Longer stays (4-7 days): 5-8 options per meal (more variety needed)
+    - Extended stays (8+ days): 8-10 options per meal (maximum variety)
+    
+    We provide fewer options than total meals to account for:
+    - Repeat visits to favorites
+    - Meals prepared at accommodation
+    - Spontaneous dining choices
+    """
+    try:
+        duration_days = (out_date - in_date).days
+    except Exception:
+        # Fallback if dates are invalid
+        duration_days = 1
+        logger.warning(f"Could not calculate duration between {in_date} and {out_date}, defaulting to 1 day")
+    
+    # Ensure minimum 1 day
+    duration_days = max(1, duration_days)
+    
+    # Calculate recommendations based on duration
+    if duration_days == 1:
+        # 1 day: minimal options (2-3 per meal)
+        per_meal = 3
+    elif duration_days <= 3:
+        # 2-3 days: moderate options (4-5 per meal)
+        per_meal = 5
+    elif duration_days <= 7:
+        # 4-7 days: good variety (6-8 per meal)
+        per_meal = min(8, 4 + duration_days)
+    else:
+        # 8+ days: maximum variety (8-10 per meal)
+        per_meal = min(10, 8 + (duration_days - 7) // 3)
+    
+    logger.info(f"Duration: {duration_days} days → Recommending {per_meal} restaurants per meal type")
+    
+    return {
+        "breakfast": per_meal,
+        "lunch": per_meal,
+        "dinner": per_meal,
+        "total": per_meal * 3  # Total unique restaurants to fetch
+    }
+
 # ----------------------------
 # Google Places v1 (refactored)
 # ----------------------------
@@ -95,7 +216,14 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
             body["pageToken"] = next_token
 
         r = await client.post(GOOGLE_PLACES_SEARCH_URL, headers=headers, json=body, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
+        
+        if r.status_code != 200:
+            error_body = r.text
+            logger.error(f"Google Places API error: {r.status_code} - {error_body}")
+            if r.status_code == 403:
+                logger.error("403 Forbidden: Check if 'Places API (New)' is enabled in Google Cloud Console and billing is set up")
+            r.raise_for_status()
+        
         data = r.json() or {}
 
         results = data.get("places", []) or []
@@ -136,7 +264,14 @@ async def _place_details(client: httpx.AsyncClient, place_id: str) -> Dict[str, 
 
     url = f"{GOOGLE_PLACES_DETAILS_URL}/{place_id}"
     r = await client.get(url, headers=headers, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
+    
+    if r.status_code != 200:
+        error_body = r.text
+        logger.error(f"Google Places Details API error: {r.status_code} - {error_body}")
+        if r.status_code == 403:
+            logger.error("403 Forbidden: Check if 'Places API (New)' is enabled in Google Cloud Console and billing is set up")
+        r.raise_for_status()
+    
     data = r.json() or {}
 
     weekday_text = ((data.get("regularOpeningHours") or {}).get("weekdayDescriptions")) or []
@@ -150,34 +285,166 @@ async def _place_details(client: httpx.AsyncClient, place_id: str) -> Dict[str, 
     }
 
 # ----------------------------
-# Redis
-# ----------------------------
-_redis: Optional[redis_async.Redis] = None
-
-async def _get_redis() -> Optional[redis_async.Redis]:
-    global _redis
-    if not REDIS_URL:
-        return None
-    if _redis is None:
-        _redis = redis_async.from_url(REDIS_URL, decode_responses=True)
-        logger.info(f"Redis client ready: {REDIS_URL}")
-    return _redis
-
-@app.on_event("shutdown")
-async def _shutdown():
-    global _redis
-    if _redis:
-        try:
-            _redis.close()
-        finally:
-            _redis = None
-
-# ----------------------------
 # Endpoints
 # ----------------------------
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+async def _process_city(
+    client: httpx.AsyncClient,
+    seg: LocationSegmentRestaurant,
+    keyword: Optional[str],
+    user_preferences: Optional[UserPreferencesRestaurant]
+) -> CityRestaurantResult:
+    """
+    Process a single city's restaurant recommendations.
+    This function is designed to be called in parallel for multiple cities.
+    """
+    # Calculate meal recommendations based on stay duration
+    meal_config = _calculate_meal_recommendations(seg.in_date, seg.out_date)
+    total_needed = meal_config["total"]
+    
+    # Check cache first
+    cache_key = None
+    rc = await _get_redis()
+    if rc:
+        try:
+            cache_key = "dining:" + seg.city.lower() + ":" + json.dumps(
+                (user_preferences.model_dump() if user_preferences else {}),
+                sort_keys=True
+            ) + f":{seg.in_date}:{seg.out_date}"
+            cached = await rc.get(cache_key)
+            if cached:
+                logger.info(f"Cache hit for {seg.city}")
+                return CityRestaurantResult(**json.loads(cached))
+        except Exception as e:
+            logger.warning(f"Cache read error for {seg.city}: {e}")
+
+    # Fetch more raw results than needed for filtering/ranking
+    raw = await _text_search_city(client, seg.city, keyword, total_needed * 2)
+
+    # Fetch details in parallel if enabled
+    details_map: Dict[str, Dict[str, Any]] = {}
+    if PLACES_FETCH_DETAILS and raw:
+        batch: List[str] = []
+        for i, r in enumerate(raw):
+            pid = r.get("place_id")
+            if not pid:
+                continue
+            batch.append(pid)
+            if len(batch) == 8 or i == len(raw) - 1:
+                results = await asyncio.gather(*[_place_details(client, b) for b in batch], return_exceptions=True)
+                for pid_, det in zip(batch, results):
+                    if not isinstance(det, Exception):
+                        details_map[pid_] = det
+                batch = []
+
+    # Process and normalize results
+    items: List[Tuple[Dict[str, Any], float]] = []
+    for r in raw:
+        loc = (r.get("geometry") or {}).get("location") or {}
+        lat, lng = loc.get("lat"), loc.get("lng")
+        if lat is None or lng is None:
+            continue
+
+        det = details_map.get(r.get("place_id"), {}) if PLACES_FETCH_DETAILS else {}
+        addr = det.get("formatted_address") or r.get("formatted_address") or r.get("vicinity") or ""
+        phone = det.get("international_phone_number")
+        website = det.get("website")
+        weekday_text = (det.get("opening_hours") or {}).get("weekday_text") or []
+        open_hours = _weekday_text_to_openhours(weekday_text) if weekday_text else None
+        rating = float(r.get("rating") or 0.0)
+        types = r.get("types") or []
+        price = "$$"
+        pid = r.get("place_id") or ""
+
+        norm = {
+            "name": r.get("name", ""),
+            "type": " ".join(types[:2]) if types else "restaurant",
+            "rating": rating,
+            "price": price,
+            "address": addr,
+            "location_latitude": lat,
+            "location_longitude": lng,
+            "phone_number": phone,
+            "business_url": website,
+            "Maps_url": _maps_url(pid),
+            "directions_url": _directions_url(pid, lat, lng),
+            "open_hours": open_hours.model_dump() if open_hours else None,
+            "description": (det.get("editorial_summary") or {}).get("overview"),
+            "details": None,
+        }
+        items.append((norm, rating))
+
+    # Sort and deduplicate
+    items.sort(key=lambda x: (-x[0]["rating"], x[0]["name"] or ""))
+    seen = set()
+    top_norm: List[Dict[str, Any]] = []
+    for norm, _ in items:
+        key = norm.get("Maps_url") or (norm.get("name"), norm.get("location_latitude"),
+                                       norm.get("location_longitude"))
+        if key in seen:
+            continue
+        seen.add(key)
+        top_norm.append(norm)
+        if len(top_norm) == total_needed:
+            break
+
+    top_norm = top_norm[:total_needed]
+
+    # Split restaurants by meal type based on establishment types
+    b_list: List[RestaurantDetails] = []
+    l_list: List[RestaurantDetails] = []
+    d_list: List[RestaurantDetails] = []
+
+    for norm in top_norm:
+        types = norm.get("type", "").lower()
+        rest = RestaurantDetails(**norm)
+        
+        # Breakfast: cafes, bakeries, breakfast spots
+        if any(word in types for word in ["cafe", "bakery", "breakfast", "brunch", "coffee"]):
+            b_list.append(rest)
+        
+        # Lunch: all restaurants + casual dining (most versatile meal)
+        l_list.append(rest)
+        
+        # Dinner: restaurants (exclude cafes/fast food for evening dining)
+        if not any(word in types for word in ["cafe", "fast_food", "bakery", "coffee"]):
+            d_list.append(rest)
+
+    # Ensure minimum results per meal (fallback to all restaurants if insufficient)
+    min_per_meal = min(3, meal_config["breakfast"])
+    if len(b_list) < min_per_meal:
+        b_list = [RestaurantDetails(**n) for n in top_norm[:meal_config["breakfast"]]]
+    if len(d_list) < min_per_meal:
+        d_list = [RestaurantDetails(**n) for n in top_norm[:meal_config["dinner"]]]
+
+    # Limit to calculated amounts based on stay duration
+    b_list = b_list[:meal_config["breakfast"]]
+    l_list = l_list[:meal_config["lunch"]]
+    d_list = d_list[:meal_config["dinner"]]
+
+    city_result = CityRestaurantResult(
+        city=seg.city,
+        recommendations=MealRecommendations(
+            breakfast=b_list, lunch=l_list, dinner=d_list
+        )
+    )
+    
+    logger.info(
+        f"City: {seg.city}, Duration: {(seg.out_date - seg.in_date).days} days, "
+        f"Restaurants: {len(b_list)} breakfast, {len(l_list)} lunch, {len(d_list)} dinner"
+    )
+
+    # Cache the result
+    if rc and cache_key:
+        try:
+            await rc.set(cache_key, json.dumps(city_result.model_dump()), ex=1800)
+        except Exception as e:
+            logger.warning(f"Cache write error for {seg.city}: {e}")
+
+    return city_result
 
 @app.post("/suggest", response_model=RestaurantSearchResponse)
 async def suggest(req: RestaurantSearchRequest):
@@ -201,119 +468,41 @@ async def suggest(req: RestaurantSearchRequest):
         return " ".join(bits).strip() or None
 
     keyword = _build_keyword(req.user_preferences)
-    out: List[CityRestaurantResult] = []
-
+    
+    logger.info(f"Processing {len(req.locations)} cities in PARALLEL")
+    
+    # Process all cities in parallel
     async with httpx.AsyncClient() as client:
-        for seg in req.locations:
-            cache_key = None
-            rc = await _get_redis()
-            if rc:
-                try:
-                    cache_key = "dining:" + seg.city.lower() + ":" + json.dumps(
-                        (req.user_preferences.model_dump() if req.user_preferences else {}),
-                        sort_keys=True
-                    )
-                    cached = await rc.get(cache_key)
-                    if cached:
-                        out.append(CityRestaurantResult(**json.loads(cached)))
-                        continue
-                except Exception:
-                    pass
+        tasks = [
+            _process_city(client, seg, keyword, req.user_preferences)
+            for seg in req.locations
+        ]
+        
+        # Execute all city processing tasks in parallel
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        # Handle results and exceptions
+        out: List[CityRestaurantResult] = []
+        for i, result in enumerate(results):
+            if isinstance(result, Exception):
+                city_name = req.locations[i].city
+                logger.error(f"Error processing {city_name}: {result}")
+                # Skip failed cities or return partial results
+                continue
+            out.append(result)
 
-            raw = await _text_search_city(client, seg.city, keyword, DINING_LIMIT * 3)
-
-            details_map: Dict[str, Dict[str, Any]] = {}
-            if PLACES_FETCH_DETAILS and raw:
-                batch: List[str] = []
-                for i, r in enumerate(raw):
-                    pid = r.get("place_id")
-                    if not pid:
-                        continue
-                    batch.append(pid)
-                    if len(batch) == 8 or i == len(raw) - 1:
-                        results = await asyncio.gather(*[_place_details(client, b) for b in batch], return_exceptions=True)
-                        for pid_, det in zip(batch, results):
-                            if not isinstance(det, Exception):
-                                details_map[pid_] = det
-                        batch = []
-
-            items: List[Tuple[Dict[str, Any], float]] = []
-            for r in raw:
-                loc = (r.get("geometry") or {}).get("location") or {}
-                lat, lng = loc.get("lat"), loc.get("lng")
-                if lat is None or lng is None:
-                    continue
-
-                det = details_map.get(r.get("place_id"), {}) if PLACES_FETCH_DETAILS else {}
-                addr = det.get("formatted_address") or r.get("formatted_address") or r.get("vicinity") or ""
-                phone = det.get("international_phone_number")
-                website = det.get("website")
-                weekday_text = (det.get("opening_hours") or {}).get("weekday_text") or []
-                open_hours = _weekday_text_to_openhours(weekday_text) if weekday_text else None
-                rating = float(r.get("rating") or 0.0)
-                types = r.get("types") or []
-                price = "$$"
-                pid = r.get("place_id") or ""
-
-                norm = {
-                    "name": r.get("name", ""),
-                    "type": " ".join(types[:2]) if types else "restaurant",
-                    "rating": rating,
-                    "price": price,
-                    "address": addr,
-                    "location_latitude": lat,
-                    "location_longitude": lng,
-                    "phone_number": phone,
-                    "business_url": website,
-                    "Maps_url": _maps_url(pid),
-                    "directions_url": _directions_url(pid, lat, lng),
-                    "open_hours": open_hours.model_dump() if open_hours else None,
-                    "description": (det.get("editorial_summary") or {}).get("overview"),
-                    "details": None,
-                }
-                items.append((norm, rating))
-
-            items.sort(key=lambda x: (-x[0]["rating"], x[0]["name"] or ""))
-            seen = set()
-            top_norm: List[Dict[str, Any]] = []
-            for norm, _ in items:
-                key = norm.get("Maps_url") or (norm.get("name"), norm.get("location_latitude"),
-                                               norm.get("location_longitude"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                top_norm.append(norm)
-                if len(top_norm) == DINING_LIMIT:
-                    break
-
-            top_norm = top_norm[:DINING_LIMIT]
-
-            b_list = [RestaurantDetails(**n) for n in top_norm]
-            l_list = [RestaurantDetails(**n) for n in top_norm]
-            d_list = [RestaurantDetails(**n) for n in top_norm]
-
-            city_result = CityRestaurantResult(
-                city=seg.city,
-                recommendations=MealRecommendations(
-                    breakfast=b_list, lunch=l_list, dinner=d_list
-                )
-            )
-
-            if rc and cache_key:
-                try:
-                    await rc.set(cache_key, json.dumps(city_result.model_dump()), ex=1800)
-                except Exception:
-                    pass
-
-            out.append(city_result)
-
-    # ✅ Print the response before returning
+    # Log response summary
     response = RestaurantSearchResponse(restaurants=out)
-    print('================ Dining service search response ================')
-    print(response.model_dump_json(indent=2))  # Pretty print as JSON
+    total_restaurants = sum(
+        len(city.recommendations.breakfast) + 
+        len(city.recommendations.lunch) + 
+        len(city.recommendations.dinner) 
+        for city in out
+    )
+    logger.info(f"Returning {len(out)} city results with {total_restaurants} total restaurant recommendations")
 
     return response
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8003)
+    uvicorn.run(app, host="0.0.0.0", port=APP_PORT)

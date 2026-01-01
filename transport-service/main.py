@@ -1,7 +1,9 @@
 from __future__ import annotations
 import os
 import asyncio
+import json
 import logging
+import uvicorn
 from typing import Dict, Any, List, DefaultDict, Tuple
 from collections import defaultdict
 from datetime import datetime, date
@@ -38,6 +40,9 @@ from utilities import (
     enrich_itinerary_with_closest_restaurants,
     _normalize_images,
 )
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ------------------------------------------------------------------------------
 # Logging
@@ -83,8 +88,8 @@ def _get_user_lock(user_id: str) -> asyncio.Lock:
 # ------------------------------------------------------------------------------
 # Health / readiness
 # ------------------------------------------------------------------------------
-@app.get("/healthz")
-async def healthz() -> Dict[str, str]:
+@app.get("/health")
+async def health() -> Dict[str, str]:
     return {"status": "ok"}
 
 @app.get("/readyz")
@@ -132,7 +137,6 @@ def _ensure_ops_str(v: Any) -> str:
         return v if v.strip() else "N/A"
     # e.g. opening_hours is a dict in your payload
     try:
-        import json
         return json.dumps(v, ensure_ascii=False)
     except Exception:
         return "N/A"
@@ -828,7 +832,6 @@ async def plan_travel(request: TravelPlanRequest) -> TravelPlanResponse:
     return await _manage_day_wise_itinerary_core(request)
 
 if __name__ == "__main__":
-    import uvicorn
-    port = int(os.getenv("PORT", "8007"))
+    port = int(os.getenv("PORT", "8010"))  # Correct port for transport-service
     logger.info("starting transport-service on 0.0.0.0:%s", port)
     uvicorn.run(app, host="0.0.0.0", port=port)

@@ -3,15 +3,32 @@ from __future__ import annotations
 import os
 from dotenv import load_dotenv
 load_dotenv()
-qry_key = os.getenv('qry')
 import aiohttp
 import json
-from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instruction
+from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
 import aiohttp
 from typing import Any, Dict, List
 from google.genai import types
 from google import genai
-client_qry = genai.Client(api_key=qry_key)
+import logging
+
+# Setup logger
+logger = logging.getLogger("chat-service.utility")
+
+# Lazy client initialization to avoid import errors if key is missing
+_client_qry = None
+
+def get_query_client():
+    """Get or create the genai client for query generation."""
+    global _client_qry
+    if _client_qry is None:
+        qry_key = os.getenv('qry') or os.getenv('GOOGLE_GEMINI_API_KEY')
+        if not qry_key:
+            logger.error("❌ Missing API key for query generation")
+            raise ValueError("Missing API key: set 'qry' or 'GOOGLE_GEMINI_API_KEY' in .env")
+        _client_qry = genai.Client(api_key=qry_key)
+        logger.debug("✅ Query client initialized")
+    return _client_qry
 
 from typing import Any, Dict
 
@@ -49,7 +66,7 @@ async def add_to_memory_fun(model_response: str, user_response: str, user_id, th
                 response.raise_for_status()  # Raise an exception for bad status codes (4xx or 5xx)
                 return await response.json()
         except aiohttp.ClientError as e:
-            print(f"Error calling {endpoint}: {e}")
+            logger.error(f"❌ Error calling {endpoint}: {e}")
             return {"error": str(e)}
 
 
@@ -80,7 +97,7 @@ async def search_memory_fun(queries, user_id, thread_id):
                 response.raise_for_status()
                 return await response.json()
         except aiohttp.ClientError as e:
-            print(f"Error calling {endpoint}: {e}")
+            logger.error(f"❌ Error calling {endpoint}: {e}")
             return {"error": str(e)}
 
 
@@ -131,6 +148,7 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
         List[str]: A list of exactly 4 follow-up queries
     """
 
+    logger.debug(f"🔄 Generating follow-up queries for message: {user_messge[:50]}...")
 
     # Format the user input
     input_message = {
@@ -145,9 +163,10 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
     }
 
     try:
-
-        response = await client_qry.aio.models.generate_content(
-                    model="gemini-2.5-flash",
+        client = get_query_client()
+        logger.debug(f"📤 Calling Gemini 1.5 Flash for follow-up generation...")
+        response = await client.aio.models.generate_content(
+                    model="gemini-1.5-flash",  # Changed from 2.5 to 1.5 due to quota
                     contents=input_message,
                     config=types.GenerateContentConfig(
                         system_instruction=query_generte_system_instructions,
@@ -160,13 +179,14 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
             raw_response = response.candidates[0].content.parts[0].text
             parsed = json.loads(raw_response)
             parsed = parsed.get("follow_up_queries", [])
-            print(' RMEMEBR TP REMOVE THIS')
-            print(parsed)
+            logger.info(f"✅ Generated {len(parsed)} follow-up queries")
+            logger.debug(f"Queries: {parsed}")
             return parsed
-            #return parsed.get("follow_up_queries", [])
+        else:
+            logger.warning(f"⚠️  No candidates in follow-up generation response")
 
     except Exception as e:
-        print("Error generating follow-up queries:", e)
+        logger.error(f"❌ Error generating follow-up queries: {e}")
 
     return []
 
@@ -415,7 +435,7 @@ async def call_get_updated_state(user_id, user_config):
         async with session.post(f"{BASE_URL}/get_updated_state", json=payload) as resp:
             resp.raise_for_status()
             response = await resp.json()
-    print("got the response")
+    logger.debug("✅ Got response from planner service")
     #print(response)
     #print("got the response")
     user_config['experiences'] = response.get('raw_experience_response')
@@ -443,12 +463,16 @@ async def add_to_memory_fun(model_response: str, user_response: str, user_id: st
     }
     headers = {"X-Service-Auth": MEMO_SERVICE_TOKEN}
 
+    logger.debug(f"📞 Calling memory service: add_to_memory (user: {user_id}, thread: {thread_id})")
     async with aiohttp.ClientSession() as session:
         try:
             async with session.post(endpoint, json=payload, headers=headers) as response:
                 response.raise_for_status()
-                return await response.json()
+                result = await response.json()
+                logger.debug(f"✅ Memory added successfully")
+                return result
         except Exception as e:
+            logger.error(f"❌ Memory service error (add): {e}")
             return {"error": str(e)}
 
 async def search_memory_fun(queries: List[str], user_id: str, thread_id: str, top_k: int = 8):
@@ -461,10 +485,15 @@ async def search_memory_fun(queries: List[str], user_id: str, thread_id: str, to
     }
     headers = {"X-Service-Auth": MEMO_SERVICE_TOKEN}
 
+    logger.debug(f"📞 Calling memory service: search_memory ({len(queries)} queries, top_k={top_k})")
     async with aiohttp.ClientSession() as session:
         try:
             async with session.post(endpoint, json=payload, headers=headers) as response:
                 response.raise_for_status()
-                return await response.json()
+                result = await response.json()
+                result_count = len(result.get("results", []))
+                logger.debug(f"✅ Memory search returned {result_count} results")
+                return result
         except Exception as e:
+            logger.error(f"❌ Memory service error (search): {e}")
             return {"error": str(e), "results": []}

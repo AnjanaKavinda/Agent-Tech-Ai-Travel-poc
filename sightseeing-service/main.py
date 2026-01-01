@@ -1,10 +1,12 @@
 from __future__ import annotations
-import os, time, json, asyncio
+import os, time, json, asyncio, logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from datetime import date
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from redis import asyncio as redis_async
 
 from utils import (
     Item,
@@ -16,31 +18,112 @@ from utils import (
     diff_experiences_data,
     PlacesAPIError,  # surfaced from utils for clear mapping
 )
+from dotenv import load_dotenv
+
+load_dotenv()
+# -------- Logging setup
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger("sightseeing-service")
 
 app = FastAPI(title="sightseeing-service", version="1.2.1", root_path="/sightseeing")
 
-# -------- Env (no hardcoded keys here ideally)
-GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "AIzaSyCDXOmCn15dQA3DJjub7acGtNFVrPcQVDo")
+# -------- Environment variables (no hardcoded keys)
+GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECS", "12"))
 CACHE_TTL_SEC = int(os.getenv("CACHE_TTL_SEC", "300"))
 PAGINATION_DELAY_S = float(os.getenv("GOOGLE_PAGINATION_DELAY_SECS", "1.2"))
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/5")
 
 GEMINI_GENERATE_KEY = os.getenv("GEMINI_GENERATE_KEY", "")
 GEMINI_SUGGEST_KEY  = os.getenv("GEMINI_SUGGEST_KEY", "")
 
-# -------- Cache (search fanout)
-_cache: Dict[str, Dict[str, Any]] = {}
-def cache_get(k: str) -> Optional[Any]:
-    ent = _cache.get(k)
+# Validate required environment variables
+if not GOOGLE_MAPS_API_KEY:
+    logger.warning("GOOGLE_MAPS_API_KEY not configured - /search endpoint will fail")
+if not GEMINI_GENERATE_KEY:
+    logger.warning("GEMINI_GENERATE_KEY not configured - /plan_experiences will fail")
+if not GEMINI_SUGGEST_KEY:
+    logger.warning("GEMINI_SUGGEST_KEY not configured - /suggest_experiences will fail")
+
+# -------- Redis Cache (replaces in-memory cache)
+_redis: Optional[redis_async.Redis] = None
+
+async def get_redis() -> Optional[redis_async.Redis]:
+    """Get or create Redis connection"""
+    global _redis
+    if not REDIS_URL:
+        logger.warning("REDIS_URL not configured, caching disabled")
+        return None
+    if _redis is None:
+        try:
+            _redis = redis_async.from_url(REDIS_URL, decode_responses=False)
+            await _redis.ping()
+            logger.info(f"Connected to Redis successfully: {REDIS_URL}")
+        except Exception as e:
+            logger.error(f"Failed to connect to Redis: {e}")
+            _redis = None
+    return _redis
+
+async def cache_get(k: str) -> Optional[Any]:
+    """Get value from Redis cache with fallback to in-memory"""
+    r = await get_redis()
+    if not r:
+        # Fallback to in-memory cache if Redis unavailable
+        return _memory_cache_get(k)
+    try:
+        data = await r.get(k)
+        if data:
+            return json.loads(data)
+    except Exception as e:
+        logger.error(f"Redis get error for key {k}: {e}")
+        return _memory_cache_get(k)
+    return None
+
+async def cache_set(k: str, v: Any, ttl: int = CACHE_TTL_SEC) -> None:
+    """Set value in Redis cache with fallback to in-memory"""
+    r = await get_redis()
+    if not r:
+        # Fallback to in-memory cache if Redis unavailable
+        _memory_cache_set(k, v)
+        return
+    try:
+        await r.setex(k, ttl, json.dumps(v))
+    except Exception as e:
+        logger.error(f"Redis set error for key {k}: {e}")
+        _memory_cache_set(k, v)
+
+# -------- Fallback in-memory cache (for when Redis is unavailable)
+_memory_cache: Dict[str, Dict[str, Any]] = {}
+
+def _memory_cache_get(k: str) -> Optional[Any]:
+    """In-memory cache fallback"""
+    ent = _memory_cache.get(k)
     if not ent:
         return None
     if time.time() - ent["ts"] > CACHE_TTL_SEC:
-        _cache.pop(k, None)
+        _memory_cache.pop(k, None)
         return None
     return ent["data"]
 
-def cache_set(k: str, v: Any) -> None:
-    _cache[k] = {"ts": time.time(), "data": v}
+def _memory_cache_set(k: str, v: Any) -> None:
+    """In-memory cache fallback"""
+    _memory_cache[k] = {"ts": time.time(), "data": v}
+
+@app.on_event("shutdown")
+async def shutdown():
+    """Cleanup Redis connection on shutdown"""
+    global _redis
+    if _redis:
+        try:
+            await _redis.close()
+            logger.info("Redis connection closed")
+        except Exception as e:
+            logger.error(f"Error closing Redis connection: {e}")
+        finally:
+            _redis = None
 
 # -------- Schemas for endpoints
 class SuggestExperienceRequest(BaseModel):
@@ -53,6 +136,10 @@ class SuggestExperienceResponse(BaseModel):
 
 class DetailedExperiencesRequest(BaseModel):
     user_id: str
+    current_experience_data: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Current experience data state. If None, will generate new plan. Pass existing state for updates."
+    )
     user_preferences: List[str] = Field(default_factory=list)
     considerations: Optional[List[str]] = None
     add_experiences: Optional[List[str]] = None
@@ -74,13 +161,86 @@ class SearchRequest(BaseModel):
     city: str
     prefs: Dict[str, Any] = Field(default_factory=dict)
     limit: int = Field(default=12, ge=1, le=25)
+    in_date: Optional[date] = Field(default=None, description="Check-in date for duration calculation")
+    out_date: Optional[date] = Field(default=None, description="Check-out date for duration calculation")
 
 class SearchResponse(BaseModel):
     items: List[Item] = Field(default_factory=list)
+    
+class BulkSearchRequest(BaseModel):
+    """Request model for searching multiple cities in parallel with duration-based optimization"""
+    cities: List[str] = Field(..., description="List of cities to search")
+    prefs: Dict[str, Any] = Field(default_factory=dict, description="User preferences for attractions")
+    locations: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Detailed location info with in_date/out_date for each city"
+    )
+
+class CitySearchResult(BaseModel):
+    """Result for a single city search"""
+    city: str
+    items: List[Item] = Field(default_factory=list)
+    duration_days: Optional[int] = None
+    recommended_count: Optional[int] = None
+
+class BulkSearchResponse(BaseModel):
+    """Response model for bulk city searches"""
+    results: List[CitySearchResult] = Field(default_factory=list)
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+def _calculate_attraction_limit(in_date: Optional[date], out_date: Optional[date], default_limit: int = 12) -> int:
+    """
+    Calculate the appropriate number of attractions based on stay duration.
+    
+    Logic:
+    - Day trip (1 day): 3-5 attractions (quality over quantity, time for exploration)
+    - Short stay (2-3 days): 8-10 attractions (good variety without rushing)
+    - Medium stay (4-7 days): 12-15 attractions (full exploration, some repeats)
+    - Long stay (8+ days): 18-25 attractions (maximum variety, deeper exploration)
+    
+    Assumptions:
+    - Tourists typically visit 3-5 attractions per day
+    - Need buffer for travel time, meals, rest
+    - Some attractions take half-day or full-day
+    """
+    if not in_date or not out_date:
+        logger.info(f"No dates provided, using default limit: {default_limit}")
+        return default_limit
+    
+    try:
+        duration_days = (out_date - in_date).days
+    except Exception as e:
+        logger.warning(f"Could not calculate duration: {e}, using default limit")
+        return default_limit
+    
+    # Ensure minimum 1 day
+    duration_days = max(1, duration_days)
+    
+    # Calculate based on duration
+    if duration_days == 1:
+        # Day trip: 3-5 key attractions
+        limit = 5
+    elif duration_days == 2:
+        # Weekend: 8 attractions (4 per day)
+        limit = 8
+    elif duration_days == 3:
+        # Long weekend: 10 attractions
+        limit = 10
+    elif duration_days <= 5:
+        # Work week: 12-15 attractions (3 per day)
+        limit = min(15, 10 + (duration_days - 3) * 2)
+    elif duration_days <= 7:
+        # Full week: 15-18 attractions
+        limit = min(18, 15 + (duration_days - 5))
+    else:
+        # Extended stay: 18-25 attractions (2-3 per day with deeper exploration)
+        limit = min(25, 18 + (duration_days - 7) // 2)
+    
+    logger.info(f"Duration: {duration_days} days → Recommending {limit} attractions")
+    return limit
 
 # -------- Prompt loader (defensive)
 def load_prompt(name: str) -> str:
@@ -190,82 +350,123 @@ def _lock(user_id: str) -> asyncio.Lock:
 
 @app.post("/suggest_experiences", response_model=SuggestExperienceResponse)
 async def suggest_experiences(req: SuggestExperienceRequest) -> SuggestExperienceResponse:
-    data = await _gemini_suggest(req.queries)
-    return SuggestExperienceResponse(user_id=req.user_id, results=data)
+    logger.info(f"Suggest experiences request for user_id={req.user_id}, queries={len(req.queries)}")
+    try:
+        data = await _gemini_suggest(req.queries)
+        logger.info(f"Successfully generated {len(data)} experience suggestions for user_id={req.user_id}")
+        return SuggestExperienceResponse(user_id=req.user_id, results=data)
+    except Exception as e:
+        logger.error(f"Failed to suggest experiences for user_id={req.user_id}: {e}")
+        raise
 
 @app.post("/plan_experiences", response_model=DetailedExperiencesAgentResponse)
 async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExperiencesAgentResponse:
     uid = request.user_id
-    async with _lock(uid):
-        state = _user_state.get(uid) or {"sample_experience_data": []}
-        sample = state["sample_experience_data"]
+    logger.info(f"Plan experiences request for user_id={uid}")
+    logger.debug(f"Request details - preferences: {len(request.user_preferences)}, "
+                 f"add_countries: {request.add_countries}, remove_countries: {request.remove_countries_ids}, "
+                 f"add_cities: {request.add_cities}, remove_cities: {request.remove_cities_ids}")
+    
+    # STATELESS: Accept state from request instead of loading from memory
+    # Maintain backward compatibility: check in-memory state if not provided
+    if request.current_experience_data is not None:
+        # Stateless mode: use provided state
+        sample = request.current_experience_data
+        logger.info(f"Using provided experience data (stateless mode) for user_id={uid}")
+    else:
+        # Backward compatibility: use in-memory state
+        logger.warning(f"No current_experience_data provided, falling back to in-memory state for user_id={uid}")
+        async with _lock(uid):
+            state = _user_state.get(uid) or {"sample_experience_data": []}
+            sample = state["sample_experience_data"]
+    
+    payload = {
+        "sample_experience_data": sample,
+        "user_preferences": request.user_preferences,
+        "considerations": request.considerations,
+        "add_experiences": request.add_experiences,
+        "remove_experiences_ids": request.remove_experiences_ids,
+        "add_countries": request.add_countries,
+        "remove_countries_ids": request.remove_countries_ids,
+        "add_regions": request.add_regions,
+        "remove_regions_ids": request.remove_regions_ids,
+        "add_cities": request.add_cities,
+        "remove_cities_ids": request.remove_cities_ids,
+    }
 
-        payload = {
-            "sample_experience_data": sample,
-            "user_preferences": request.user_preferences,
-            "considerations": request.considerations,
-            "add_experiences": request.add_experiences,
-            "remove_experiences_ids": request.remove_experiences_ids,
-            "add_countries": request.add_countries,
-            "remove_countries_ids": request.remove_countries_ids,
-            "add_regions": request.add_regions,
-            "remove_regions_ids": request.remove_regions_ids,
-            "add_cities": request.add_cities,
-            "remove_cities_ids": request.remove_cities_ids,
-        }
+    logger.info(f"Calling Gemini LLM for experience generation, user_id={uid}")
+    updated = await _gemini_generate_dataset(payload)
+    logger.info(f"LLM generated {len(updated or [])} countries for user_id={uid}")
 
-        updated = await _gemini_generate_dataset(payload)
+    # Enrich verified fixed-location experiences with real coords via Places
+    logger.info(f"Starting coordinate enrichment for user_id={uid}")
+    q_texts: List[str] = []
+    exp_ids: List[str] = []
+    for country in updated or []:
+        for region in country.get("regions", []) or []:
+            for city in region.get("cities", []) or []:
+                city_name = city.get("name")
+                for exp in city.get("experiences", []) or []:
+                    if exp.get("fixed_location") is True:
+                        name = exp.get("name")
+                        if name and city_name:
+                            q_texts.append(
+                                f"{name}, {city_name}, {region.get('name')}, {country.get('name')}"
+                            )
+                            exp_ids.append(exp.get("id"))
 
-        # Enrich verified fixed-location experiences with real coords via Places
-        q_texts: List[str] = []
-        exp_ids: List[str] = []
-        for country in updated or []:
-            for region in country.get("regions", []) or []:
-                for city in region.get("cities", []) or []:
-                    city_name = city.get("name")
-                    for exp in city.get("experiences", []) or []:
-                        if exp.get("fixed_location") is True:
-                            name = exp.get("name")
-                            if name and city_name:
-                                q_texts.append(
-                                    f"{name}, {city_name}, {region.get('name')}, {country.get('name')}"
-                                )
-                                exp_ids.append(exp.get("id"))
+    async def _fetch(q: str):
+        try:
+            return await resolve_text_to_coords(q, GOOGLE_MAPS_API_KEY, REQUEST_TIMEOUT)
+        except PlacesAPIError:
+            return None
+        except Exception:
+            return None
 
-        async def _fetch(q: str):
-            try:
-                return await resolve_text_to_coords(q, GOOGLE_MAPS_API_KEY, REQUEST_TIMEOUT)
-            except PlacesAPIError:
-                return None
-            except Exception:
-                return None
+    coords: List[Optional[Tuple[float, float]]] = []
+    if q_texts:
+        logger.info(f"Enriching {len(q_texts)} fixed-location experiences with coordinates, user_id={uid}")
+        coords = await asyncio.gather(*[_fetch(q) for q in q_texts])
+        successful_coords = sum(1 for c in coords if c is not None)
+        logger.info(f"Successfully resolved {successful_coords}/{len(q_texts)} coordinates, user_id={uid}")
+    else:
+        logger.info(f"No fixed-location experiences to enrich, user_id={uid}")
 
-        coords: List[Optional[Tuple[float, float]]] = []
-        if q_texts:
-            coords = await asyncio.gather(*[_fetch(q) for q in q_texts])
+    id_to_coords: Dict[str, Optional[Tuple[float, float]]] = {eid: c for eid, c in zip(exp_ids, coords)}
 
-        id_to_coords: Dict[str, Optional[Tuple[float, float]]] = {eid: c for eid, c in zip(exp_ids, coords)}
+    for country in updated or []:
+        for region in country.get("regions", []) or []:
+            for city in region.get("cities", []) or []:
+                for exp in city.get("experiences", []) or []:
+                    eid = exp.get("id")
+                    if not eid:
+                        continue
+                    c = id_to_coords.get(eid)
+                    if c is None:
+                        exp["fixed_location"] = False
+                    else:
+                        exp["coordinates"] = [float(c[0]), float(c[1])]
 
-        for country in updated or []:
-            for region in country.get("regions", []) or []:
-                for city in region.get("cities", []) or []:
-                    for exp in city.get("experiences", []) or []:
-                        eid = exp.get("id")
-                        if not eid:
-                            continue
-                        c = id_to_coords.get(eid)
-                        if c is None:
-                            exp["fixed_location"] = False
-                        else:
-                            exp["coordinates"] = [float(c[0]), float(c[1])]
+    summarized = strip_ids_and_coordinates(updated or [])
+    updates = diff_experiences_data(sample or [], updated or [])
 
-        summarized = strip_ids_and_coordinates(updated or [])
-        updates = diff_experiences_data(sample or [], updated or [])
+    logger.info(f"Computed diffs for user_id={uid}: "
+               f"added_countries={len(updates.get('new_countries_add', {}))}, "
+               f"removed_countries={len(updates.get('countries_remove', {}))}")
 
-        state["sample_experience_data"] = updated
-        _user_state[uid] = state
+    # STATELESS: Update in-memory state only for backward compatibility
+    # Travel Planner should manage state, not this service
+    if request.current_experience_data is None:
+        # Only update in-memory state if using legacy mode
+        async with _lock(uid):
+            state = _user_state.get(uid) or {}
+            state["sample_experience_data"] = updated
+            _user_state[uid] = state
+            logger.debug(f"Updated in-memory state (legacy mode) for user_id={uid}")
 
-        return DetailedExperiencesAgentResponse(
+    logger.info(f"Successfully completed plan_experiences for user_id={uid}")
+
+    return DetailedExperiencesAgentResponse(
             user_id=uid,
             raw_response=updated,
             summarized_response=summarized,
@@ -276,26 +477,45 @@ async def plan_experiences(request: DetailedExperiencesRequest) -> DetailedExper
 @app.post("/search", response_model=SearchResponse)
 async def search(req: SearchRequest) -> SearchResponse:
     city = (req.city or "").strip()
+    
+    # Calculate duration-based limit if dates provided
+    effective_limit = req.limit
+    if req.in_date and req.out_date:
+        calculated_limit = _calculate_attraction_limit(req.in_date, req.out_date, req.limit)
+        effective_limit = min(calculated_limit, req.limit) if req.limit else calculated_limit
+        logger.info(f"Duration-based limit calculated: {calculated_limit}, effective: {effective_limit}")
+    
+    logger.info(f"Search request for city={city}, limit={effective_limit}, prefs={list(req.prefs.keys())}")
+    
     if not city:
+        logger.warning("Search request missing city parameter")
         raise HTTPException(400, {"error": "missing_city"})
     if not GOOGLE_MAPS_API_KEY:
+        logger.error("GOOGLE_MAPS_API_KEY not configured")
         raise HTTPException(500, {"error": "missing_google_maps_api_key"})
 
-    ck = f"sights:{city}:{req.limit}:{stable_json(req.prefs)}"
-    cached = cache_get(ck)
+    ck = f"sights:{city}:{effective_limit}:{stable_json(req.prefs)}"
+    if req.in_date and req.out_date:
+        ck += f":{req.in_date}:{req.out_date}"
+    
+    cached = await cache_get(ck)
     if cached:
+        logger.info(f"Cache HIT for city={city}, returning {len(cached)} items from cache")
         return SearchResponse(items=[Item(**x) for x in cached])
 
+    logger.info(f"Cache MISS for city={city}, calling Google Places API")
     try:
         raw = await google_search(
             city=city,
-            limit=req.limit,
+            limit=effective_limit,
             prefs=req.prefs,
             api_key=GOOGLE_MAPS_API_KEY,
             timeout_secs=REQUEST_TIMEOUT,
             pagination_delay_s=PAGINATION_DELAY_S,
         )
+        logger.info(f"Google Places API returned {len(raw or [])} raw results for city={city}")
     except PlacesAPIError as e:
+        logger.error(f"Google Places API error for city={city}: status={e.status_code}, detail={e.detail}")
         raise HTTPException(
             status_code=502,
             detail={
@@ -305,13 +525,146 @@ async def search(req: SearchRequest) -> SearchResponse:
             },
         )
     except Exception as e:
+        logger.error(f"Unexpected error during Google Places search for city={city}: {e}")
         raise HTTPException(500, {"error": "search_unexpected_failure", "message": str(e)})
 
     items = normalize_items(raw or [])
-    cache_set(ck, [x.model_dump() for x in items])
-    print('================print sightseeing service search response==================',items)
+    await cache_set(ck, [x.model_dump() for x in items])
+    
+    logger.info(f"Returning {len(items)} sightseeing items for city={city}, effective_limit={effective_limit}")
+    
     return SearchResponse(items=items)
+
+async def _search_single_city(
+    city: str,
+    prefs: Dict[str, Any],
+    in_date: Optional[date],
+    out_date: Optional[date],
+    default_limit: int = 12
+) -> CitySearchResult:
+    """
+    Search for attractions in a single city with duration-based optimization.
+    Designed to be called in parallel for multiple cities.
+    """
+    city = city.strip()
+    
+    # Calculate duration-based limit
+    limit = _calculate_attraction_limit(in_date, out_date, default_limit)
+    duration_days = (out_date - in_date).days if (in_date and out_date) else None
+    
+    logger.info(f"Searching {city}: duration={duration_days} days, limit={limit}")
+    
+    if not GOOGLE_MAPS_API_KEY:
+        logger.error(f"GOOGLE_MAPS_API_KEY not configured for city={city}")
+        raise HTTPException(500, {"error": "missing_google_maps_api_key"})
+
+    # Check cache
+    ck = f"sights:{city}:{limit}:{stable_json(prefs)}"
+    if in_date and out_date:
+        ck += f":{in_date}:{out_date}"
+    
+    cached = await cache_get(ck)
+    if cached:
+        logger.info(f"Cache HIT for city={city}")
+        return CitySearchResult(
+            city=city,
+            items=[Item(**x) for x in cached],
+            duration_days=duration_days,
+            recommended_count=limit
+        )
+
+    # Fetch from Google Places API
+    logger.info(f"Cache MISS for city={city}, calling Google Places API")
+    try:
+        raw = await google_search(
+            city=city,
+            limit=limit,
+            prefs=prefs,
+            api_key=GOOGLE_MAPS_API_KEY,
+            timeout_secs=REQUEST_TIMEOUT,
+            pagination_delay_s=PAGINATION_DELAY_S,
+        )
+        logger.info(f"Google Places API returned {len(raw or [])} results for city={city}")
+    except PlacesAPIError as e:
+        logger.error(f"Google Places API error for city={city}: {e.detail}")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error for city={city}: {e}")
+        raise
+
+    items = normalize_items(raw or [])
+    await cache_set(ck, [x.model_dump() for x in items])
+    
+    logger.info(f"Returning {len(items)} attractions for {city} (duration: {duration_days} days)")
+    
+    return CitySearchResult(
+        city=city,
+        items=items,
+        duration_days=duration_days,
+        recommended_count=limit
+    )
+
+@app.post("/search_bulk", response_model=BulkSearchResponse)
+async def search_bulk(req: BulkSearchRequest) -> BulkSearchResponse:
+    """
+    Search for attractions in multiple cities in parallel with duration-based optimization.
+    
+    This endpoint processes multiple cities concurrently, significantly faster than
+    calling /search multiple times. It also intelligently adjusts the number of
+    attractions based on the duration of stay in each city.
+    """
+    if not req.cities:
+        raise HTTPException(400, {"error": "missing_cities"})
+    
+    logger.info(f"Bulk search request for {len(req.cities)} cities in PARALLEL")
+    
+    # Prepare city search tasks
+    tasks = []
+    for i, city in enumerate(req.cities):
+        in_date = None
+        out_date = None
+        
+        # Extract dates from locations if provided
+        if req.locations and i < len(req.locations):
+            loc = req.locations[i]
+            in_date = loc.get("in_date")
+            out_date = loc.get("out_date")
+            
+            # Convert string dates to date objects if needed
+            if isinstance(in_date, str):
+                from datetime import datetime
+                in_date = datetime.strptime(in_date, "%Y-%m-%d").date()
+            if isinstance(out_date, str):
+                from datetime import datetime
+                out_date = datetime.strptime(out_date, "%Y-%m-%d").date()
+        
+        tasks.append(_search_single_city(city, req.prefs, in_date, out_date))
+    
+    # Execute all searches in parallel
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    
+    # Process results and handle exceptions
+    city_results = []
+    for i, result in enumerate(results):
+        if isinstance(result, Exception):
+            city_name = req.cities[i]
+            logger.error(f"Error searching {city_name}: {result}")
+            # Add empty result for failed city
+            city_results.append(CitySearchResult(
+                city=city_name,
+                items=[],
+                duration_days=None,
+                recommended_count=0
+            ))
+        else:
+            city_results.append(result)
+    
+    # Log summary
+    total_attractions = sum(len(r.items) for r in city_results)
+    logger.info(f"Bulk search complete: {len(city_results)} cities, {total_attractions} total attractions")
+    
+    return BulkSearchResponse(results=city_results)
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8004)
+    uvicorn.run(app, host="0.0.0.0", port=8007)

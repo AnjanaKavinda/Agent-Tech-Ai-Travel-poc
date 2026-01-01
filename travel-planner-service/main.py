@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from typing import Dict, Any, Optional, List, Callable, Tuple, Awaitable, Union
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
@@ -34,7 +35,9 @@ from utils import (
     compact_dict,
     coords_of,
 )
+from dotenv import load_dotenv
 
+load_dotenv()
 # ==============================================================================
 # Logging
 # ==============================================================================
@@ -53,16 +56,15 @@ def _ctx(extra: Dict[str, Any] | None = None, **kwargs) -> Dict[str, Any]:
 # ==============================================================================
 # Feature flags / env
 # ==============================================================================
-USE_LLM = os.getenv("PLANNER_USE_LLM", "0").lower() in {"1", "true", "yes", "on"}
 RESULT_LIMIT          = int(os.getenv("RESULT_LIMIT", "12"))
 MAX_PARALLEL_CALLS    = int(os.getenv("MAX_PARALLEL_CALLS", "4"))
 PER_CALL_TIMEOUT_SECS = float(os.getenv("PER_CALL_TIMEOUT_SECS", "10.0"))
 SERVICE_TOKEN         = os.getenv("SERVICE_TOKEN", "internal")
 
 # ---- Service URLs ------------------------------------------------------------
-SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://localhost:8004/sightseeing")
-DINING_URL      = os.getenv("DINING_URL", "http://localhost:8003/dining")
-TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://localhost:8007")  # transport-services
+SIGHTSEEING_URL = os.getenv("SIGHTSEEING_URL", "http://localhost:8007/sightseeing")
+DINING_URL      = os.getenv("DINING_URL", "http://localhost:8008/dining")
+TRANSPORT_URL   = os.getenv("TRANSPORT_URL", "http://localhost:8010")  # transport-services
 
 # ==============================================================================
 # HTTP client with retries
@@ -135,18 +137,50 @@ dining_cli    = ServiceClient(DINING_URL, HEADERS)
 transport_cli = ServiceClient(TRANSPORT_URL, HEADERS)
 
 # ==============================================================================
-# Redis cache (optional)
+# Redis cache (optional) with connection pooling and health check
 # ==============================================================================
 REDIS_URL = os.getenv("REDIS_URL", "")
 _redis: Optional[redis_async.Redis] = None
+_redis_health_checked: float = 0.0
+REDIS_HEALTH_CHECK_INTERVAL = 60.0  # seconds
 
 async def _get_redis() -> Optional[redis_async.Redis]:
-    global _redis
+    """Get Redis client with health check and automatic reconnection."""
+    global _redis, _redis_health_checked
     if not REDIS_URL:
         return None
-    if _redis is None:
-        _redis = redis_async.from_url(REDIS_URL, decode_responses=True)
-        logger.info("Redis initialized", extra=_ctx(url=REDIS_URL))
+    
+    now = time.time()
+    
+    # Check if we need to reconnect (no client or health check interval passed)
+    if _redis is None or (now - _redis_health_checked) > REDIS_HEALTH_CHECK_INTERVAL:
+        try:
+            if _redis is None:
+                # Create new connection with connection pooling
+                _redis = redis_async.from_url(
+                    REDIS_URL,
+                    decode_responses=True,
+                    socket_connect_timeout=2.0,
+                    socket_timeout=2.0,
+                    max_connections=10,
+                )
+                logger.info("Redis connection pool created", extra=_ctx(url=REDIS_URL))
+            
+            # Perform health check
+            await _redis.ping()
+            _redis_health_checked = now
+            logger.debug("Redis health check passed", extra=_ctx(url=REDIS_URL))
+            
+        except Exception as e:
+            logger.warning("Redis connection failed", extra=_ctx(error=str(e), url=REDIS_URL))
+            if _redis:
+                try:
+                    await _redis.close()
+                except Exception:
+                    pass
+                _redis = None
+            return None
+    
     return _redis
 
 async def cache_get(k: str) -> Optional[str]:
@@ -181,10 +215,9 @@ class PlannerRequest(BaseModel):
     destination: Union[str, List[str]]
     depart_date: date
     return_date: date
-    pax: int = 1
-    budget: Optional[float] = None
+    pax: int = Field(default=1, ge=1, le=50, description="Number of passengers (1-50)")
+    budget: Optional[float] = Field(default=None, ge=0.0, description="Budget in USD, must be non-negative")
     prefs: Dict[str, Any] = Field(default_factory=dict)
-    experience_queries: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_dates(self) -> "PlannerRequest":
@@ -214,9 +247,8 @@ async def lifespan(app: FastAPI):
     logger.info("planner startup")
     try:
         await ensure_schema()
-        logger.info("db schema ensured")
     except Exception as e:
-        logger.error("planner ensure_schema error", exc_info=True)
+        logger.warning("planner ensure_schema error (will run without persistence): %s", str(e))
 
     yield
 
@@ -253,14 +285,27 @@ async def health():
 
 @app.get("/ready")
 async def ready():
+    """
+    Readiness check. Service is ready if:
+    - Database is available (if configured), OR
+    - Running in no-persistence mode
+    """
+    from db.session import DB_ENABLED
+    
+    if not DB_ENABLED:
+        logger.info("Service ready (no-persistence mode)")
+        return {"status": "ready", "persistence": False}
+    
     try:
         ok = await ping_db()
     except Exception as e:
         logger.warning("db ping failed", extra=_ctx(error=str(e)))
         ok = False
+    
     if not ok:
         raise HTTPException(503, "db_unavailable")
-    return {"status": "ready"}
+    
+    return {"status": "ready", "persistence": True}
 
 # ==============================================================================
 # Normalizers (sightseeing / dining) — unchanged behavior
@@ -409,11 +454,6 @@ async def _gather(tasks: Dict[str, Awaitable[Any]]) -> Tuple[Dict[str, Any], Dic
             errs[name] = f"{e.__class__.__name__}: {e}"
             logger.warning("task failed", extra=_ctx(task=name, error_type=e.__class__.__name__, error=str(e)))
     return res, errs
-
-def _call_or_fallback(name: str, mod, args: List[Any], fb: Callable):
-    if mod and hasattr(mod, name):
-        return getattr(mod, name)(*args)
-    return fb(*args)
 
 def _merge_dedupe_fallback(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out, seen = [], set()
@@ -685,15 +725,10 @@ async def plan_experience(
             logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
             return PlannerResponse(itinerary=[], errors={"transport": "no_candidates: sightseeing and dining lists are empty"})
 
-        try:
-            import utilities as planner_utils
-        except Exception:
-            planner_utils = None
-
-        merged = _call_or_fallback("merge_deduplicate_items", planner_utils, [sights_items, dining_items], _merge_dedupe_fallback)
-        merged = _call_or_fallback("clamp_budget", planner_utils, [merged, req.budget], lambda items, budget: items)
-        ranked = _call_or_fallback("score_and_rank_results", planner_utils, [merged, req.prefs], _rank_fallback)
-        _ = _call_or_fallback("select_top_k", planner_utils, [ranked, min(RESULT_LIMIT, 12)], lambda items, k: items[:k])
+        # Merge, deduplicate, and rank candidates
+        merged = _merge_dedupe_fallback([sights_items, dining_items])
+        ranked = _rank_fallback(merged, req.prefs)
+        selected = ranked[:min(RESULT_LIMIT, 12)]
 
         candidates = _build_transport_candidates(
             city=city,
@@ -720,7 +755,7 @@ async def plan_experience(
         }
 
         try:
-            print(transport_payload,"what is call payload-----------------")
+            logger.debug("calling transport service", extra=_ctx(city=city, payload=transport_payload))
             transport_resp = await transport_cli.post_json("/plan_from_candidates", transport_payload, timeout=120.0)
             logger.info("transport response ok", extra=_ctx(city=city))
         except HTTPException as e:
@@ -737,32 +772,34 @@ async def plan_experience(
             logger.error("map transport response error", extra=_ctx(error=str(e)), exc_info=True)
             itinerary_items = []
 
-        # Persist
-        try:
-            async with get_session() as s:
-                it_id = await insert_itinerary(s, req.user_id, city, {
-                    **req.model_dump(),
-                    "transport_payload": transport_payload,
-                    "transport_response": transport_resp,
-                })
-                await bulk_insert_items(s, it_id, [i.model_dump() for i in itinerary_items])
-                await s.commit()
-                logger.info("persisted itinerary", extra=_ctx(user_id=req.user_id, city=city, items=len(itinerary_items)))
-        except Exception as e:
-            logger.warning("planner db persist error", extra=_ctx(error=str(e)))
+        # Persist (optional - only if DB is enabled)
+        from db.session import DB_ENABLED
+        if DB_ENABLED:
+            try:
+                async with get_session() as s:
+                    it_id = await insert_itinerary(s, req.user_id, city, {
+                        **req.model_dump(),
+                        "transport_payload": transport_payload,
+                        "transport_response": transport_resp,
+                    })
+                    await bulk_insert_items(s, it_id, [i.model_dump() for i in itinerary_items])
+                    await s.commit()
+                    logger.info("persisted itinerary", extra=_ctx(user_id=req.user_id, city=city, items=len(itinerary_items)))
+            except Exception as e:
+                logger.warning("planner db persist error", extra=_ctx(error=str(e)))
+        else:
+            logger.debug("DB disabled, skipping persistence")
 
         elapsed_ms = int((time.time() - t0) * 1000)
         logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
         return PlannerResponse(itinerary=itinerary_items, errors={})
 
-    # --------------- Multi-city path -----------------------------------------
+    # --------------- Multi-city path (PARALLEL processing) -------------------
     segments = _split_date_range(req.depart_date, req.return_date, len(cities))
-
-    all_items: List[ItineraryItem] = []
-    day_offset = 0
-
-    for city, (seg_start, seg_end) in zip(cities, segments):
-        # Build a per-segment cloned request (fixes the TypeError you hit)
+    
+    async def process_city_segment(city: str, seg_start: date, seg_end: date, segment_idx: int):
+        """Process a single city segment and return its itinerary items."""
+        # Build a per-segment cloned request
         req_seg = clone_with(req, depart_date=seg_start, return_date=seg_end)
 
         # Cache key per city segment
@@ -800,7 +837,7 @@ async def plan_experience(
 
         if not sights_items and not dining_items:
             logger.warning("no candidates for city segment", extra=_ctx(city=city))
-            continue
+            return {"city": city, "segment_idx": segment_idx, "items": [], "error": "no_candidates"}
 
         # Compose candidates & call transport per segment
         candidates = _build_transport_candidates(city, seg_start, seg_end, sights_items, dining_items)
@@ -816,17 +853,42 @@ async def plan_experience(
         }
 
         try:
-            print(transport_payload, "what is call payload-----------------")
+            logger.debug("calling transport service for segment", extra=_ctx(city=city, payload=transport_payload))
             transport_resp = await transport_cli.post_json("/plan_from_candidates", transport_payload, timeout=120.0)
-            print(transport_resp,"day wise response-----------------")
+            logger.debug("transport segment response received", extra=_ctx(city=city, response=transport_resp))
             logger.info("transport segment ok", extra=_ctx(city=city))
         except Exception as e:
             logger.warning("transport segment error", extra=_ctx(city=city, error=str(e)))
-            continue
+            return {"city": city, "segment_idx": segment_idx, "items": [], "error": str(e)}
 
         items = _map_transport_to_itinerary(transport_resp or {}, city)
-        print(items,"itinerary items-----------------")
-
+        logger.debug("mapped itinerary items for segment", extra=_ctx(city=city, items=len(items)))
+        
+        return {"city": city, "segment_idx": segment_idx, "items": items, "error": None}
+    
+    # Process all cities in parallel
+    logger.info("starting parallel multi-city processing", extra=_ctx(cities=cities, segments=len(segments)))
+    segment_tasks = [
+        process_city_segment(city, seg_start, seg_end, idx)
+        for idx, (city, (seg_start, seg_end)) in enumerate(zip(cities, segments))
+    ]
+    segment_results = await asyncio.gather(*segment_tasks, return_exceptions=True)
+    
+    # Consolidate results and rebase day numbers
+    all_items: List[ItineraryItem] = []
+    day_offset = 0
+    
+    for result in segment_results:
+        if isinstance(result, Exception):
+            logger.error("segment processing exception", extra=_ctx(error=str(result)), exc_info=result)
+            continue
+        
+        if result.get("error"):
+            logger.warning("segment had error", extra=_ctx(city=result["city"], error=result["error"]))
+            continue
+        
+        items = result["items"]
+        
         # Rebase day numbers so next city starts after the previous
         if day_offset:
             rebased = []
@@ -838,20 +900,26 @@ async def plan_experience(
         all_items.extend(items)
         if items:
             day_offset = max(day_offset, max(i.day for i in items))
+    
+    logger.info("parallel processing complete", extra=_ctx(total_items=len(all_items), cities=cities))
 
-    # Persist the whole trip (cities joined with "|")
-    try:
-        async with get_session() as s:
-            it_id = await insert_itinerary(s, req.user_id, "|".join(cities), {
-                **req.model_dump(),
-                "cities": cities,
-                "segments": [{"city": c, "start": a.isoformat(), "end": b.isoformat()} for c, (a, b) in zip(cities, segments)],
-            })
-            await bulk_insert_items(s, it_id, [i.model_dump() for i in all_items])
-            await s.commit()
-            logger.info("persisted itinerary (multi-city)", extra=_ctx(user_id=req.user_id, cities=cities, items=len(all_items)))
-    except Exception as e:
-        logger.warning("planner db persist error (multi-city)", extra=_ctx(error=str(e)))
+    # Persist the whole trip (cities joined with "|") - optional, only if DB enabled
+    from db.session import DB_ENABLED
+    if DB_ENABLED:
+        try:
+            async with get_session() as s:
+                it_id = await insert_itinerary(s, req.user_id, "|".join(cities), {
+                    **req.model_dump(),
+                    "cities": cities,
+                    "segments": [{"city": c, "start": a.isoformat(), "end": b.isoformat()} for c, (a, b) in zip(cities, segments)],
+                })
+                await bulk_insert_items(s, it_id, [i.model_dump() for i in all_items])
+                await s.commit()
+                logger.info("persisted itinerary (multi-city)", extra=_ctx(user_id=req.user_id, cities=cities, items=len(all_items)))
+        except Exception as e:
+            logger.warning("planner db persist error (multi-city)", extra=_ctx(error=str(e)))
+    else:
+        logger.debug("DB disabled, skipping persistence (multi-city)")
 
     elapsed_ms = int((time.time() - t0) * 1000)
     logger.info("plan_experience complete (multi-city)", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
@@ -865,53 +933,29 @@ from models import (
     GetUpdatedStateResponse, GetUpdatedStateRequest,
 )
 
-@app.post("/manage_day_wise_itinerary", response_model=ManageDayWiseItineraryResponse)
+@app.post("/manage_day_wise_itinerary", response_model=ManageDayWiseItineraryResponse, deprecated=True, status_code=410)
 async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
-    logger.info("legacy manage_day_wise_itinerary called", extra=_ctx(user_id=req.user_id))
-    state = get_user_state(req.user_id)
-
-    updated_experiences_data = state.get("raw_experience_response")
-    consolidated_updates_list = state.get("consolidated_updates_list")
-
-    consolidated_updates_with_conflicts = merge_diff_results(consolidated_updates_list)
-    final_consolidated_updates = clean_conflicts_with_truth(
-        consolidated_updates_with_conflicts,
-        updated_experiences_data,
-    )
-
-    payload = {
-        "user_id": req.user_id,
-        "starting_location": req.user_starting_location,
-        "considerations": req.considerations,
-        "experiences": updated_experiences_data,
-        "accomodations": [],
-        "dinning": [],
-        "flightis": [],
-        "itinerary_country_updates": req.itinerary_country_updates,
-        "new_countries_add": final_consolidated_updates["new_countries_add"],
-        "countries_remove": final_consolidated_updates["countries_remove"],
-        "itinerary_region_updates": req.itinerary_region_updates,
-        "new_regions_add_by_country": final_consolidated_updates["new_regions_add_by_country"],
-        "regions_remove_by_country": final_consolidated_updates["regions_remove_by_country"],
-        "itinerary_city_updates": req.itinerary_city_updates,
-        "new_cities_add_by_region": final_consolidated_updates["new_cities_add_by_region"],
-        "cities_remove_by_region": final_consolidated_updates["cities_remove_by_region"],
-        "itinerary_experience_updates": req.itinerary_experience_updates,
-        "new_experiences_by_city": final_consolidated_updates["new_experiences_by_city"],
-        "remove_experiences_by_city": final_consolidated_updates["remove_experiences_by_city"],
-    }
-
-    microservice_response = await call_microservice(
-        f"{TRANSPORT_URL}/manage_day_wise_itinerary",
-        payload=payload,
-    )
-
-    await save_user_state(req.user_id, "raw_itinerary_response", microservice_response.get("raw_day_wise"))
-    await save_user_state(req.user_id, "ideal_route_object", microservice_response.get("ideal_route_object"))
-
-    return ManageDayWiseItineraryResponse(
-        user_id=req.user_id,
-        summarized_day_wise=microservice_response.get("summarized_day_wise"),
+    """
+    DEPRECATED: This endpoint is no longer supported as of v1.3.0.
+    
+    Please migrate to the new /plan_experience endpoint which supports:
+    - Multi-city itineraries
+    - Parallel processing for faster response times
+    - Better caching and reliability
+    - Simplified request/response schemas
+    
+    Migration guide: See REFACTORING_SUMMARY.md
+    """
+    logger.warning("DEPRECATED: manage_day_wise_itinerary called", extra=_ctx(user_id=req.user_id, deprecated=True))
+    
+    raise HTTPException(
+        status_code=410,
+        detail={
+            "error": "endpoint_deprecated",
+            "message": "This endpoint has been deprecated. Please use /plan_experience instead.",
+            "migration_url": "https://github.com/your-repo/travel-planner-service/blob/main/REFACTORING_SUMMARY.md",
+            "deprecated_since": "v1.3.0"
+        }
     )
 
 @app.post("/get_updated_state", response_model=GetUpdatedStateResponse)

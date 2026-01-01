@@ -1,5 +1,7 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
+import logging
 
 from typing import Optional, Any, Annotated
 from typing_extensions import TypedDict
@@ -14,13 +16,18 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from langmem.short_term import RunningSummary, summarize_messages
 
-# Load environment variables
-load_dotenv()  # loads .env
+# Setup logger
+logger = logging.getLogger("chat-service.agents")
+
+# Load environment variables with explicit path
+env_path = Path(__file__).parent / '.env'
+load_dotenv(dotenv_path=env_path)
+logger.debug(f"Loaded environment from: {env_path}")
 
 # Initialize checkpointer (in production, use a separate DB)
 checkpointer = InMemorySaver()
 
-from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, parse_message_content, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, manage_day_wise_itinerary, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
+from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, manage_day_wise_itinerary, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
 from agent_prompts_schemas import chat_agent_prompt, experience_agent_prompt, itinerary_agent_prompt
 from utility_funcs import add_to_memory_fun
 
@@ -34,64 +41,45 @@ class GraphState(TypedDict):
 
 
 
-chat_key = os.getenv('chat')
-exp_key = os.getenv('exp')
-itin_key = os.getenv('itin')
-sum_key = os.getenv('sum')
+# Import rate-limited model factory
+from model_factory import create_rate_limited_model, get_quota_status
 
 # -------------------------------
-#  LLM MODEL CONFIGURATION
+#  LLM MODEL CONFIGURATION (with rate limiting)
 # -------------------------------
-model_chat = ChatGoogleGenerativeAI(
-    cache=False,
-    cached_content=None,
-    include_thoughts=False,
-    model="models/gemini-2.5-flash",
+# Using gemini-1.5-flash as fallback due to gemini-2.5-flash daily quota (20 req/day)
+logger.info("🔧 Initializing rate-limited models...")
+logger.warning("⚠️  Using gemini-1.5-flash due to gemini-2.5-flash quota limits")
+model_chat = create_rate_limited_model(
+    model_type='chat',
+    model_name="models/gemini-1.5-flash",  # Changed from 2.5 to 1.5
     temperature=0.7,
-    google_api_key=chat_key,
     max_retries=3,
-    n=1,
-    timeout=None,
-
+    timeout=None
 )
 
-model_exp= ChatGoogleGenerativeAI(
-    cache=False,
-    cached_content=None,
-    include_thoughts=False,
-    model="models/gemini-2.5-flash",
+model_exp = create_rate_limited_model(
+    model_type='exp',
+    model_name="models/gemini-1.5-flash",  # Changed from 2.5 to 1.5
     temperature=0.7,
-    google_api_key=exp_key,
     max_retries=3,
-    n=1,
-    timeout=None,
-
+    timeout=None
 )
 
-model_itin = ChatGoogleGenerativeAI(
-    cache=False,
-    cached_content=None,
-    include_thoughts=False,
-    model="models/gemini-2.5-flash",
+model_itin = create_rate_limited_model(
+    model_type='itin',
+    model_name="models/gemini-1.5-flash",  # Changed from 2.5 to 1.5
     temperature=0.7,
-    google_api_key=itin_key,
     max_retries=3,
-    n=1,
-    timeout=None,
-
+    timeout=None
 )
 
-summarization_model= ChatGoogleGenerativeAI(
-    cache=False,
-    cached_content=None,
-    include_thoughts=False,
-    model="models/gemini-2.5-flash",
+summarization_model = create_rate_limited_model(
+    model_type='sum',
+    model_name="models/gemini-1.5-flash",  # Changed from 2.5 to 1.5
     temperature=0.8,
-    google_api_key=sum_key,
     max_retries=3,
-    n=1,
-    timeout=None,
-
+    timeout=None
 )
 
 # NOTE : in production , pre cache the system insturctoins for each agent model. google context cache
@@ -273,6 +261,13 @@ async def invoke_agent(message, config_for_this_user):
             - raw_llm_response (str): The natural language response from the LLM.
             - prompt_list (list): The list of prompts/queries
     """
+    user_id = config_for_this_user.get('user_id', 'unknown')
+    thread_id = config_for_this_user.get('thread_id', 'unknown')
+    
+    logger.info(f"🎭 Multi-agent orchestration started")
+    logger.debug(f"Config: user={user_id}, thread={thread_id}")
+    logger.debug(f"Message: {message[:100]}...")
+    
     response = await app.ainvoke(
         {
             "messages": [
@@ -282,22 +277,25 @@ async def invoke_agent(message, config_for_this_user):
         config={"configurable": config_for_this_user},
     )
 
-
-    #print("got final response")
-    #print(response)
+    logger.info(f"✅ Agent workflow completed")
     raw_llm_response = response['messages'][-1].content
+    logger.debug(f"LLM response: {raw_llm_response[:100]}...")
 
     # TODO: `user_profile` currently contains placeholder dummy data.
     # In production, this should be replaced with real user preference data
     # collected when the user first registers and fetched from the database.
+    logger.debug(f"🔄 Generating follow-up queries...")
     prompt_list = await generate_follow_up_queries(
         message,
         last_reply=raw_llm_response,
         user_profile="Prefers calm, natural, and relaxing places. Interested in nature, scenic views, and wellness activities."
     )
+    logger.info(f"✅ Generated {len(prompt_list)} follow-up prompts")
 
     # save the thread histry
-    await add_to_memory_fun(raw_llm_response, message, config_for_this_user['user_id'], config_for_this_user['thread_id'])
-    #print("memry saved")
+    logger.debug(f"💾 Saving conversation to memory...")
+    await add_to_memory_fun(raw_llm_response, message, user_id, thread_id)
+    logger.debug(f"✅ Memory saved")
+    
     return raw_llm_response, prompt_list
 
