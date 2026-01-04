@@ -1,5 +1,15 @@
 # AI Travel System – Master README
 
+## 📚 **Quick Links**
+
+- **[📖 Complete Documentation Index](./docs/INDEX.md)** - All documentation organized by category
+- **[🚀 Quick Start Guide](./docs/setup/QUICK_START_GUIDE.md)** - Get started in 15 minutes
+- **[⚡ Optimization Summary](./docs/optimization/OPTIMIZATION_SUMMARY.md)** - Latest performance improvements
+- **[🧪 Test Suite](./tests/INDEX.md)** - All tests organized by category
+- **[📋 Project Organization Rules](./PROJECT_ORGANIZATION_RULES.md)** - File organization guidelines
+
+---
+
 ## Overview
 
 This repository contains a **modular AI-powered travel system** composed of five independently running microservices.  

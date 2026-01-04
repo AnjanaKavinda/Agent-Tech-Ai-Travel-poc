@@ -27,14 +27,19 @@ class GeminiClient:
     - Async-friendly: runs sync SDK method in a thread.
     """
 
-    def __init__(self, api_key: str, default_model: str = "gemini-2.0-flash", default_temperature: float = 0.2):
+    def __init__(
+        self, 
+        api_key: str, 
+        default_model: str = None, 
+        default_temperature: float = None
+    ):
         if not (_genai_pkg and _genai_types):
             raise RuntimeError("google-ai SDK not available. Install `google-ai` and try again.")
         if not api_key:
             raise RuntimeError("Gemini API key is empty.")
         self._client = _genai_pkg.Client(api_key=api_key)
-        self._default_model = default_model
-        self._default_temp = default_temperature
+        self._default_model = default_model or os.getenv("PLANNER_GEMINI_MODEL", "gemini-2.0-flash")
+        self._default_temp = default_temperature if default_temperature is not None else float(os.getenv("PLANNER_GEMINI_TEMPERATURE", "0.2"))
 
     # ---------- helpers ----------
     @staticmethod
@@ -43,10 +48,15 @@ class GeminiClient:
 
     @classmethod
     def from_env(cls) -> "GeminiClient":
-        api_key = "AIzaSyBIqEc4V5-o4GxsrKo3djWYgao6hZZR4oM"
-        model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-        temp = float(os.getenv("GEMINI_TEMPERATURE", "0.2"))
-        return cls(api_key="AIzaSyBIqEc4V5-o4GxsrKo3djWYgao6hZZR4oM", default_model=model, default_temperature=temp)
+        # CRITICAL: Never hardcode API keys - always use environment variables
+        api_key = os.getenv("GOOGLE_GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "Gemini API key not found. Please set GOOGLE_GEMINI_API_KEY or GEMINI_API_KEY environment variable."
+            )
+        model = os.getenv("PLANNER_GEMINI_MODEL", "gemini-2.0-flash")
+        temp = float(os.getenv("PLANNER_GEMINI_TEMPERATURE", "0.2"))
+        return cls(api_key=api_key, default_model=model, default_temperature=temp)
 
     # ---------- core calls ----------
     async def generate_text(

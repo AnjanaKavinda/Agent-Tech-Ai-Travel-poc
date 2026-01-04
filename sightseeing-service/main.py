@@ -40,6 +40,9 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/5")
 GEMINI_GENERATE_KEY = os.getenv("GEMINI_GENERATE_KEY", "")
 GEMINI_SUGGEST_KEY  = os.getenv("GEMINI_SUGGEST_KEY", "")
 
+# Model configuration for LLM calls
+SIGHTSEEING_MODEL = os.getenv("SIGHTSEEING_MODEL", "gemini-2.5-flash")
+
 # Validate required environment variables
 if not GOOGLE_MAPS_API_KEY:
     logger.warning("GOOGLE_MAPS_API_KEY not configured - /search endpoint will fail")
@@ -304,7 +307,7 @@ async def _gemini_generate_dataset(payload: Dict[str, Any]) -> List[Dict[str, An
         from google.genai import types
         inputs = [{"role": "user", "parts": [{"text": json.dumps(payload, ensure_ascii=False)}]}]
         resp = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+            model=SIGHTSEEING_MODEL,
             contents=inputs,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -325,7 +328,7 @@ async def _gemini_suggest(queries: List[str]) -> Dict[str, str]:
         from google.genai import types
         inputs = [{"role": "user", "parts": [{"text": str(queries)}]}]
         resp = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+            model=SIGHTSEEING_MODEL,
             contents=inputs,
             config=types.GenerateContentConfig(
                 system_instruction=SUGGEST_PROMPT,

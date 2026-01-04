@@ -20,6 +20,9 @@ from repo import insert_itinerary, bulk_insert_items
 # ---- LLM client (kept to avoid breaking imports) ----------------------------
 from llm.gemini_client import GeminiClient  # noqa: F401
 
+# ---- Accommodation suggester (new feature) ----------------------------------
+from accommodation_suggester import AccommodationSuggester
+
 # ---- Old state utils (kept for legacy endpoints) ----------------------------
 from utils import (
     call_microservice,
@@ -137,6 +140,12 @@ dining_cli    = ServiceClient(DINING_URL, HEADERS)
 transport_cli = ServiceClient(TRANSPORT_URL, HEADERS)
 
 # ==============================================================================
+# Accommodation Suggester (new feature)
+# ==============================================================================
+accommodation_suggester = AccommodationSuggester()
+logger.info("Accommodation suggester initialized")
+
+# ==============================================================================
 # Redis cache (optional) with connection pooling and health check
 # ==============================================================================
 REDIS_URL = os.getenv("REDIS_URL", "")
@@ -218,6 +227,18 @@ class PlannerRequest(BaseModel):
     pax: int = Field(default=1, ge=1, le=50, description="Number of passengers (1-50)")
     budget: Optional[float] = Field(default=None, ge=0.0, description="Budget in USD, must be non-negative")
     prefs: Dict[str, Any] = Field(default_factory=dict)
+    
+    # NEW: Accommodation suggestions flag
+    include_accommodations: bool = Field(
+        default=False, 
+        description="Include accommodation suggestions in the response"
+    )
+    
+    # NEW: Trip context for accommodation preferences (optional)
+    trip_context: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Full trip context with accommodation_preference, budget breakdown, travelers, etc."
+    )
 
     @model_validator(mode="after")
     def validate_dates(self) -> "PlannerRequest":
@@ -234,9 +255,29 @@ class ItineraryItem(BaseModel):
     tags: List[str] = Field(default_factory=list)
     meta: Dict[str, Any] = Field(default_factory=dict)
 
+class AccommodationSummary(BaseModel):
+    """Summary of accommodation suggestions"""
+    total_cities: int = 0
+    total_nights: int = 0
+    estimated_accommodation_cost: float = 0.0
+    accommodation_budget: Optional[float] = None
+    within_budget: Optional[bool] = None
+    min_rating_filter: float = 3.5
+    budget_per_night: Optional[float] = None
+
 class PlannerResponse(BaseModel):
     itinerary: List[ItineraryItem] = Field(default_factory=list)
     errors: Dict[str, str] = Field(default_factory=dict)
+    
+    # NEW: Accommodation suggestions
+    accommodations: Optional[Dict[str, List[Dict[str, Any]]]] = Field(
+        default=None,
+        description="Accommodation suggestions keyed by 'City_DayX-Y'"
+    )
+    accommodation_summary: Optional[AccommodationSummary] = Field(
+        default=None,
+        description="Summary of accommodation costs and budget"
+    )
 
 # ==============================================================================
 # App + lifecycle
@@ -790,9 +831,61 @@ async def plan_experience(
         else:
             logger.debug("DB disabled, skipping persistence")
 
+        # ============= NEW: Accommodation Suggestions =============
+        accommodations_data = None
+        accommodation_summary_data = None
+        
+        if req.include_accommodations:
+            logger.info("🏨 Fetching accommodation suggestions for single-city itinerary...")
+            try:
+                # Convert itinerary items to dict format for suggester
+                itinerary_dicts = [
+                    {
+                        'day': item.day,
+                        'date': req.depart_date.isoformat() if item.day == 1 else 
+                                (req.depart_date + timedelta(days=item.day-1)).isoformat(),
+                        'city': city,
+                        'location': item.location,
+                        'title': item.title
+                    }
+                    for item in itinerary_items
+                ]
+                
+                # Get trip context or build minimal one
+                trip_ctx = req.trip_context or {
+                    'budget': {'total': req.budget or 0},
+                    'duration_days': (req.return_date - req.depart_date).days + 1,
+                    'travelers': {'adults': req.pax, 'children': 0},
+                    'accommodation_preference': req.prefs.get('accommodation', {})
+                }
+                
+                # Call accommodation suggester
+                accommodation_result = await accommodation_suggester.suggest_accommodations_for_itinerary(
+                    itinerary=itinerary_dicts,
+                    trip_context=trip_ctx
+                )
+                
+                accommodations_data = accommodation_result.get('suggestions', {})
+                summary = accommodation_result.get('summary', {})
+                accommodation_summary_data = AccommodationSummary(**summary)
+                
+                logger.info(
+                    f"✓ Accommodation suggestions added: {len(accommodations_data)} locations, "
+                    f"${summary.get('estimated_accommodation_cost', 0):.2f} estimated cost"
+                )
+                
+            except Exception as e:
+                logger.error(f"Failed to fetch accommodation suggestions: {e}", exc_info=True)
+                # Don't fail the whole request, just skip accommodations
+        
         elapsed_ms = int((time.time() - t0) * 1000)
         logger.info("plan_experience complete", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
-        return PlannerResponse(itinerary=itinerary_items, errors={})
+        return PlannerResponse(
+            itinerary=itinerary_items, 
+            errors={},
+            accommodations=accommodations_data,
+            accommodation_summary=accommodation_summary_data
+        )
 
     # --------------- Multi-city path (PARALLEL processing) -------------------
     segments = _split_date_range(req.depart_date, req.return_date, len(cities))
@@ -921,9 +1014,60 @@ async def plan_experience(
     else:
         logger.debug("DB disabled, skipping persistence (multi-city)")
 
+    # ============= NEW: Accommodation Suggestions (Multi-City) =============
+    accommodations_data = None
+    accommodation_summary_data = None
+    
+    if req.include_accommodations and all_items:
+        logger.info("🏨 Fetching accommodation suggestions for multi-city itinerary...")
+        try:
+            # Convert itinerary items to dict format for suggester
+            itinerary_dicts = [
+                {
+                    'day': item.day,
+                    'date': (req.depart_date + timedelta(days=item.day-1)).isoformat(),
+                    'city': item.location.split(',')[0].strip() if ',' in item.location else item.location,
+                    'location': item.location,
+                    'title': item.title
+                }
+                for item in all_items
+            ]
+            
+            # Get trip context or build minimal one
+            trip_ctx = req.trip_context or {
+                'budget': {'total': req.budget or 0},
+                'duration_days': (req.return_date - req.depart_date).days + 1,
+                'travelers': {'adults': req.pax, 'children': 0},
+                'accommodation_preference': req.prefs.get('accommodation', {})
+            }
+            
+            # Call accommodation suggester
+            accommodation_result = await accommodation_suggester.suggest_accommodations_for_itinerary(
+                itinerary=itinerary_dicts,
+                trip_context=trip_ctx
+            )
+            
+            accommodations_data = accommodation_result.get('suggestions', {})
+            summary = accommodation_result.get('summary', {})
+            accommodation_summary_data = AccommodationSummary(**summary)
+            
+            logger.info(
+                f"✓ Accommodation suggestions added: {len(accommodations_data)} locations, "
+                f"${summary.get('estimated_accommodation_cost', 0):.2f} estimated cost"
+            )
+            
+        except Exception as e:
+            logger.error(f"Failed to fetch accommodation suggestions: {e}", exc_info=True)
+            # Don't fail the whole request, just skip accommodations
+
     elapsed_ms = int((time.time() - t0) * 1000)
     logger.info("plan_experience complete (multi-city)", extra=_ctx(user_id=req.user_id, elapsed_ms=elapsed_ms))
-    return PlannerResponse(itinerary=all_items, errors={})
+    return PlannerResponse(
+        itinerary=all_items, 
+        errors={},
+        accommodations=accommodations_data,
+        accommodation_summary=accommodation_summary_data
+    )
 
 # ==============================================================================
 # Legacy endpoints (unchanged signatures) to keep your FE working

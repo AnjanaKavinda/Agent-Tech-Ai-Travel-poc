@@ -540,9 +540,11 @@ async def plan_experience(
     remove_regions_ids=[],
     add_cities=[],
     remove_cities_ids=[],
+    include_accommodations: bool = True,  # Enable by default
 ):
     """
     Update the user's trip plan by adding or removing countries, regions, cities, or experiences.
+    Optionally includes accommodation suggestions for each city/day based on budget and preferences.
     Note that all arguments are optional and list of strings
 
     Args:
@@ -556,12 +558,16 @@ async def plan_experience(
         remove_regions_ids : Regions to remove by ID. This will also removes related  cities and experiences
         add_cities : Free-text names of cities to add .
         remove_cities_ids : Cities to remove by ID. This will also removes related experiences
+        include_accommodations : Whether to include accommodation suggestions (default: True).
 
     Returns:
-        str: Summary of changes applied to the user's plan.
+        str: Summary of changes applied to the user's plan (including accommodation suggestions if requested).
     """
     config = config["configurable"]
     user_id = config['user_id']
+    
+    # Get trip context if available
+    trip_context = config.get('trip_context', None)
 
     user_preferences = considerations or []
     considerations = considerations or []
@@ -577,11 +583,41 @@ async def plan_experience(
 
     resposne = {" An error occured"}
     try:
-        resposne = await call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids)
+        resposne = await call_plan_experience(
+            user_id, 
+            user_preferences, 
+            considerations, 
+            add_experiences, 
+            remove_experiences_ids, 
+            add_countries, 
+            remove_countries_ids, 
+            add_regions, 
+            remove_regions_ids, 
+            add_cities, 
+            remove_cities_ids,
+            include_accommodations=include_accommodations,
+            trip_context=trip_context
+        )
         #print("[ end ] plan_experience")
-        return resposne['summarized_experience_response']
-    except:
-        return resposne
+        
+        # Build comprehensive response
+        response_parts = [resposne.get('summarized_experience_response', '')]
+        
+        # Add accommodation summary if available
+        if 'accommodation_summary' in resposne and resposne['accommodation_summary']:
+            acc_summary = resposne['accommodation_summary']
+            response_parts.append(
+                f"\n\n🏨 Accommodation Suggestions:\n"
+                f"• {acc_summary.get('total_cities', 0)} cities with accommodations\n"
+                f"• {acc_summary.get('total_nights', 0)} total nights\n"
+                f"• Estimated cost: ${acc_summary.get('estimated_accommodation_cost', 0):.2f}\n"
+                f"• Budget: ${acc_summary.get('accommodation_budget', 0):.2f}\n"
+                f"• Within budget: {'Yes ✓' if acc_summary.get('within_budget') else 'No (consider budget hotels)'}"
+            )
+        
+        return ''.join(response_parts)
+    except Exception as e:
+        return f"An error occurred: {str(e)}"
 
 
 

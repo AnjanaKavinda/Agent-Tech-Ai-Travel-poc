@@ -1,19 +1,28 @@
 from __future__ import annotations
 
 import os
-from dotenv import load_dotenv
-load_dotenv()
-import aiohttp
 import json
-from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
 import aiohttp
-from typing import Any, Dict, List
+from dotenv import load_dotenv
 from google.genai import types
 from google import genai
-import logging
+
+from agent_prompts_schemas import FollowUpQueryList, query_generte_system_instructions
+from cache_layer import Cache, make_cache_key
 
 # Setup logger
 logger = logging.getLogger("chat-service.utility")
+
+# Load environment variables with explicit path (avoid import-time surprises)
+_env_path = Path(__file__).parent / ".env"
+load_dotenv(dotenv_path=_env_path)
+
+# Cache (Redis if configured, otherwise in-memory)
+_cache = Cache()
 
 # Lazy client initialization to avoid import errors if key is missing
 _client_qry = None
@@ -30,8 +39,6 @@ def get_query_client():
         logger.debug("✅ Query client initialized")
     return _client_qry
 
-from typing import Any, Dict
-
 from db.session import ensure_schema, get_session
 
 async def connect_database() -> None:
@@ -39,7 +46,13 @@ async def connect_database() -> None:
     await ensure_schema()
 
 MEMO_BASE_URL = "http://0.0.0.0:8009"
-async def add_to_memory_fun(model_response: str, user_response: str, user_id, thread_id: str):
+async def add_to_memory_fun(
+    model_response: str,
+    user_response: str,
+    user_id,
+    thread_id: str,
+    meta: Optional[Dict[str, Any]] = None,
+):
     """
     Asynchronously calls the /add_to_memory endpoint to store a conversation turn.
 
@@ -57,10 +70,12 @@ async def add_to_memory_fun(model_response: str, user_response: str, user_id, th
         "model_response": model_response,
         "user_response": user_response,
         "user_id": user_id,
-        "thread_id": thread_id
+        "thread_id": thread_id,
+        "meta": meta or {},
     }
 
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=6)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
             async with session.post(endpoint, json=payload) as response:
                 response.raise_for_status()  # Raise an exception for bad status codes (4xx or 5xx)
@@ -69,9 +84,7 @@ async def add_to_memory_fun(model_response: str, user_response: str, user_id, th
             logger.error(f"❌ Error calling {endpoint}: {e}")
             return {"error": str(e)}
 
-
-
-async def search_memory_fun(queries, user_id, thread_id):
+async def search_memory_fun(queries, user_id, thread_id, top_k: int = 8):
     """
     Asynchronously calls the /search_memory endpoint to retrieve relevant memories.
 
@@ -87,11 +100,12 @@ async def search_memory_fun(queries, user_id, thread_id):
     payload = {
         "query": queries,
         "user_id": user_id,
-        "thread_id": thread_id
+    "thread_id": thread_id,
+    "top_k": top_k,
     }
 
-
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=6)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
             async with session.post(endpoint, json=payload) as response:
                 response.raise_for_status()
@@ -162,11 +176,22 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
         }]
     }
 
+    cache_key = make_cache_key(
+        "followups",
+        {"user_message": user_messge, "last_reply": last_reply, "user_profile": user_profile},
+    )
+    cached = _cache.get_json(cache_key)
+    if cached is not None:
+        return cached
+
+    # Get model name from environment variable
+    query_model_name = os.getenv("QUERY_MODEL_NAME", "gemini-2.0-flash-exp")
+    
     try:
         client = get_query_client()
-        logger.debug(f"📤 Calling Gemini 1.5 Flash for follow-up generation...")
+        logger.debug(f"📤 Calling {query_model_name} for follow-up generation...")
         response = await client.aio.models.generate_content(
-                    model="gemini-1.5-flash",  # Changed from 2.5 to 1.5 due to quota
+                    model=query_model_name,
                     contents=input_message,
                     config=types.GenerateContentConfig(
                         system_instruction=query_generte_system_instructions,
@@ -181,6 +206,7 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
             parsed = parsed.get("follow_up_queries", [])
             logger.info(f"✅ Generated {len(parsed)} follow-up queries")
             logger.debug(f"Queries: {parsed}")
+            _cache.set_json(cache_key, parsed)
             return parsed
         else:
             logger.warning(f"⚠️  No candidates in follow-up generation response")
@@ -320,7 +346,7 @@ async def call_suggest_experience(user_id, queries):
             response.raise_for_status()
             return await response.json()
         
-async def call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids):
+async def call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids, include_accommodations=False, trip_context=None):
     """
     Call the `/plan_experiences` API endpoint to update or refine a 
     user's personalized travel plan.
@@ -354,11 +380,15 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
             City identifiers to add.
         remove_cities_ids (list[str]):
             City identifiers to remove.
+        include_accommodations (bool):
+            Whether to include accommodation suggestions in the response.
+        trip_context (dict):
+            Full trip context with budget, preferences, dates, etc. for accommodation suggestions.
 
     Returns:
         dict:
             Parsed JSON response from the `/plan_experiences` microservice, 
-             containing the updated travel plan.
+             containing the updated travel plan (and accommodations if requested).
     """
     payload = {
         "user_id": user_id,
@@ -371,7 +401,9 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
         "add_regions": add_regions,
         "remove_regions_ids": remove_regions_ids,
         "add_cities": add_cities,
-        "remove_cities_ids": remove_cities_ids
+        "remove_cities_ids": remove_cities_ids,
+        "include_accommodations": include_accommodations,
+        "trip_context": trip_context
     }
 
     async with aiohttp.ClientSession() as session:

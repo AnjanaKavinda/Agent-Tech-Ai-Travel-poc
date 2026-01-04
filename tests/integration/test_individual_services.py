@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""
-Individual Service Testing Script
-Tests each service separately to identify issues before integration testing
+"""Individual service tests (pytest)
+
+This file originally started as a standalone script.
+It now contains pytest-friendly tests that:
+- don't execute heavy logic at import time
+- skip gracefully when services aren't running
 """
 
 import subprocess
@@ -12,6 +15,8 @@ import socket
 import urllib.request
 import json
 from pathlib import Path
+
+import pytest
 
 # Colors for output
 class Colors:
@@ -51,13 +56,35 @@ def check_port(host, port, timeout=2):
     except Exception:
         return False
 
-def test_health_endpoint(service_name, port):
+def _check_health_endpoint(service_name, port):
     """Test the /health endpoint of a service."""
     print_info(f"Testing {service_name} health endpoint...")
     
     if not check_port("localhost", port):
         print_error(f"Port {port} is not open. Service is not running.")
         return False
+
+
+@pytest.mark.parametrize(
+    "service_name,port",
+    [
+        ("API Gateway", 8080),
+        ("Chat Service", 8000),
+        ("User Service", 8001),
+        ("Auth Service", 8002),
+        ("Accommodation Service", 8003),
+        ("Flight Service", 8004),
+        ("Travel Planner Service", 8005),
+        ("Transport Service", 8006),
+        ("Sightseeing Service", 8007),
+        ("Dining Service", 8008),
+        ("Memory Service", 8009),
+    ],
+)
+def test_service_health_smoke(service_name: str, port: int):
+    if not check_port("localhost", port):
+        pytest.skip(f"{service_name} not running on localhost:{port}")
+    assert _check_health_endpoint(service_name, port) is True
     
     try:
         url = f"http://localhost:{port}/health"
@@ -90,7 +117,7 @@ def test_dining_service():
         return False
     
     # Test health
-    if not test_health_endpoint("Dining Service", port):
+    if not _check_health_endpoint("Dining Service", port):
         return False
     
     # Test actual functionality
@@ -162,7 +189,7 @@ def test_sightseeing_service():
         return False
     
     # Test health
-    if not test_health_endpoint("Sightseeing Service", port):
+    if not _check_health_endpoint("Sightseeing Service", port):
         return False
     
     # Test actual functionality
@@ -221,7 +248,7 @@ def test_transport_service():
         return False
     
     # Test health
-    if not test_health_endpoint("Transport Service", port):
+    if not _check_health_endpoint("Transport Service", port):
         return False
     
     # Test actual functionality
@@ -295,7 +322,7 @@ def test_travel_planner_service():
         return False
     
     # Test health
-    if not test_health_endpoint("Travel Planner Service", port):
+    if not _check_health_endpoint("Travel Planner Service", port):
         return False
     
     # Test ready endpoint

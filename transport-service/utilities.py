@@ -54,18 +54,27 @@ from google.genai.types import GoogleSearch
 grounding_tool = types.Tool(google_search=GoogleSearch())
 
 # -----------------------------
-# Model Fallback Configuration
+# Model Fallback Configuration (OPTIMIZED for Quota Management)
 # -----------------------------
-# Priority order: Try models from fastest/cheapest to slowest/most expensive
-# This prevents rate limit issues by automatically failing over to available models
-FALLBACK_MODELS = [
-    "gemini-2.5-flash",      # Primary: Fastest, cheapest, best for most tasks
-    "gemini-2.0-flash-exp",  # Backup 1: Experimental, very fast
-    "gemini-exp-1206",       # Backup 2: Experimental December model
-    "gemini-1.5-flash-8b",   # Backup 3: Smaller, faster variant
-    "gemini-1.5-flash",      # Backup 4: Stable, reliable
-    "gemini-1.5-pro",        # Last resort: Slower but higher quality
+# REDUCED from 6 to 2 models to prevent quota exhaustion
+# Strategy: Use stable, well-tested models with better quota limits
+# Priority: gemini-1.5-flash (fast, stable) → gemini-1.5-pro (fallback)
+_default_fallback_models = [
+    "gemini-1.5-flash",      # Primary: Stable, fast, good quota limits
+    "gemini-1.5-pro",        # Fallback: More capable, use only if primary fails
 ]
+
+# Allow override via environment variable (comma-separated list)
+_fallback_models_str = os.getenv("FALLBACK_MODELS", "")
+if _fallback_models_str.strip():
+    FALLBACK_MODELS = [m.strip() for m in _fallback_models_str.split(",") if m.strip()]
+    print(f"✅ Using custom fallback models from env: {FALLBACK_MODELS}")
+else:
+    FALLBACK_MODELS = _default_fallback_models
+    print(f"✅ Using optimized fallback models (2 instead of 6): {FALLBACK_MODELS}")
+
+# Primary model to use for all operations (first in fallback list)
+TRANSPORT_MODEL = os.getenv("GEMINI_MODEL", FALLBACK_MODELS[0])
 
 async def _generate_content_with_fallback(
     client: Any,
@@ -496,7 +505,7 @@ async def generate_itinerary_days(
     try:
         client = _get_client("day_allocator", api_key_4)
         response = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+            model=TRANSPORT_MODEL,
             contents=inputs,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -538,7 +547,7 @@ async def find_city_updates(id_map, itinerary_country_updates, itinerary_region_
     try:
         client = _get_client("city_update_group", api_key_3)
         response = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+            model=TRANSPORT_MODEL,
             contents=inputs,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -1066,7 +1075,7 @@ async def get_updated_itinerary_days(
     try:
         client = _get_client("day_allocator_update", api_key_4)
         response = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+            model=TRANSPORT_MODEL,
             contents=inputs,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -1479,7 +1488,7 @@ async def update_high_level_itinerary__via_LLM(
     try:
         client = _get_client("update_high_level", api_key_2)
         response = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+            model=TRANSPORT_MODEL,
             contents=user_input,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -1595,7 +1604,7 @@ async def update_single_city_itinerary_via_llm(batch_item):
         # Add 30-second timeout to prevent hanging on slow responses
         response = await asyncio.wait_for(
             client.aio.models.generate_content(
-                model="gemini-2.5-flash",
+                model=TRANSPORT_MODEL,
                 contents=llm_input,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -1642,7 +1651,7 @@ async def generate_single_city_itinerary_via_llm(batch_item):
         # Add 30-second timeout to prevent hanging on slow responses
         response = await asyncio.wait_for(
             client.aio.models.generate_content(
-                model="gemini-2.5-flash",
+                model=TRANSPORT_MODEL,
                 contents=llm_input,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
