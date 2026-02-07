@@ -289,12 +289,20 @@ class ConversationalFlowManager:
         Returns:
             Dict with trip summary
         """
+        # Helper function to safely format dates
+        def format_date(d):
+            if d is None:
+                return None
+            if isinstance(d, str):
+                return d
+            return d.isoformat()
+        
         summary = {
             "destination": self.context.destination,
             "duration": self.context.duration_days,
             "dates": {
-                "start": self.context.start_date.isoformat() if self.context.start_date else None,
-                "end": self.context.end_date.isoformat() if self.context.end_date else None
+                "start": format_date(self.context.start_date),
+                "end": format_date(self.context.end_date)
             },
             "budget": {
                 "total": self.context.budget.total,
@@ -361,9 +369,20 @@ class ConversationalFlowManager:
             lines.append(f"{self.emojis['destination']} **Destination:** {self.context.destination} ({duration_text})")
         
         if self.context.start_date:
-            lines.append(f"{self.emojis['dates']} **Dates:** {self.context.start_date.strftime('%b %d, %Y')}")
+            # Handle both date objects and strings
+            if isinstance(self.context.start_date, str):
+                start_date_str = self.context.start_date
+            else:
+                start_date_str = self.context.start_date.strftime('%b %d, %Y')
+            
+            lines.append(f"{self.emojis['dates']} **Dates:** {start_date_str}")
+            
             if self.context.end_date:
-                lines[-1] += f" to {self.context.end_date.strftime('%b %d, %Y')}"
+                if isinstance(self.context.end_date, str):
+                    end_date_str = self.context.end_date
+                else:
+                    end_date_str = self.context.end_date.strftime('%b %d, %Y')
+                lines[-1] += f" to {end_date_str}"
         
         if self.context.budget.total:
             lines.append(

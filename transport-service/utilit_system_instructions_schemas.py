@@ -7,6 +7,7 @@ from datetime import date
 # -----------------------------
 class TravelPlanRequest(BaseModel):
     user_id: str
+    thread_id: Optional[str] = Field(default=None, description="Conversation thread ID for isolating different trips by same user")
 
     # NOTE: used by /manage_day_wise_itinerary and /plan_from_candidates
     #       Must be a list (the code passes [origin]) – keep Optional for flexibility.
@@ -61,6 +62,7 @@ class DateRange(BaseModel):
 
 class CandidatePlanRequest(BaseModel):
     user_id: str
+    thread_id: Optional[str] = Field(default=None, description="Conversation thread ID for isolating different trips by same user")
     city: Optional[str] = None
 
     # Travel-planner payload sent to transport (flexible dict or list)

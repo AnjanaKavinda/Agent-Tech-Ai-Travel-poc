@@ -1,6 +1,6 @@
 # 📚 Documentation Index
 
-**Last Updated**: January 4, 2026  
+**Last Updated**: January 23, 2026  
 **Project**: Travel Agent AI - Multi-Agent System
 
 ---
@@ -30,11 +30,12 @@
 
 ### **Recent Updates (January 2026):**
 
+- ⭐ **[Context-Aware Follow-ups](./features/CONTEXT_AWARENESS_STATUS.md)** - Intelligent suggestions (NEW!)
+- ⭐ **[Intelligent Date Recommendations](./features/INTELLIGENT_DATE_RECOMMENDATIONS.md)** - Interest-based dates
+- ⭐ **[Accommodation Integration](./features/ACCOMMODATION_INTEGRATION.md)** - Hotel recommendations
 - ⭐ **[Optimization Summary](./optimization/OPTIMIZATION_SUMMARY.md)** - 75% API reduction + 4× faster
 - ⭐ **[Gemini Optimization Report](./optimization/GEMINI_OPTIMIZATION_REPORT.md)** - Gemini API optimizations
-- ⭐ **[LangGraph Optimization](./optimization/LANGGRAPH_OPTIMIZATION_COMPLETE.md)** - LangGraph improvements
-- ⭐ **[Architecture Comparison](./optimization/ARCHITECTURE_COMPARISON.md)** - Before/After visual guide
-- 🔍 **[Unused Files Audit](./legacy/UNUSED_FILES_AUDIT.md)** - Identify & cleanup unused files (NEW!)
+- � **[Bug Fixes Summary](./fixes/FIX_SUMMARY.md)** - Latest bug fixes and resolutions
 
 ---
 
@@ -43,14 +44,15 @@
 ```
 docs/
 ├── README.md (this file)
-├── setup/          # Installation & deployment (10 files)
-├── guides/         # How-to & references (7 files)
-├── optimization/   # Performance improvements (11 files)
+├── setup/          # Installation & deployment (15 files)
+├── guides/         # How-to & references (10 files)
+├── optimization/   # Performance improvements (16 files)
 ├── testing/        # Test plans & results (5 files)
-├── architecture/   # System design (5 files)
-├── features/       # New implementations (6 files)
-├── fixes/          # Bug resolutions (10 files)
-└── legacy/         # Old docs (11 files - includes unused files audit)
+├── architecture/   # System design (10 files)
+├── features/       # New implementations (11 files)
+├── fixes/          # Bug resolutions (22 files)
+├── services/       # Service-specific docs (8 files)
+└── legacy/         # Old docs (20 files)
 ```
 
 ---
@@ -59,12 +61,15 @@ docs/
 
 | I want to... | Go to... |
 |--------------|----------|
-| Deploy the system | [`setup/DEPLOYMENT_CHECKLIST.md`](./setup/DEPLOYMENT_CHECKLIST.md) |
+| Deploy the system | [`guides/DEPLOYMENT_CHECKLIST.md`](./guides/DEPLOYMENT_CHECKLIST.md) |
+| Start services | [`guides/STARTING_SERVICES_GUIDE.md`](./guides/STARTING_SERVICES_GUIDE.md) |
+| Setup environment | [`setup/QUICK_SETUP_ENV.md`](./setup/QUICK_SETUP_ENV.md) |
 | Understand optimizations | [`optimization/OPTIMIZATION_SUMMARY.md`](./optimization/OPTIMIZATION_SUMMARY.md) |
-| Configure Gemini models | [`guides/MODEL_CONFIGURATION_GUIDE.md`](./guides/MODEL_CONFIGURATION_GUIDE.md) |
+| Configure Gemini models | [`architecture/MODEL_CONFIGURATION_GUIDE.md`](./architecture/MODEL_CONFIGURATION_GUIDE.md) |
 | Fix API quota errors | [`guides/API_QUOTA_MANAGEMENT_GUIDE.md`](./guides/API_QUOTA_MANAGEMENT_GUIDE.md) |
+| Understand bug fixes | [`fixes/FIX_SUMMARY.md`](./fixes/FIX_SUMMARY.md) |
 | Test the system | [`testing/CHAT_SERVICE_TEST_PLAN.md`](./testing/CHAT_SERVICE_TEST_PLAN.md) |
-| Understand architecture | [`architecture/PROJECT_STRUCTURE.md`](./architecture/PROJECT_STRUCTURE.md) |
+| View context awareness | [`features/CONTEXT_AWARENESS_STATUS.md`](./features/CONTEXT_AWARENESS_STATUS.md) |
 
 ---
 
@@ -100,6 +105,6 @@ See full details in [`optimization/`](./optimization/) folder.
 
 ---
 
-**Total Documentation**: 64 files  
-**Last Reorganized**: January 4, 2026  
-**Status**: ✅ All files organized
+**Total Documentation**: 117+ files  
+**Last Reorganized**: January 23, 2026  
+**Status**: ✅ All files organized in appropriate folders

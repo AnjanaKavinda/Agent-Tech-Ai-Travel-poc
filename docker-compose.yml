@@ -1,6 +1,6 @@
 # docker-compose.yml
 x-healthcheck: &default-healthcheck
-  test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
+  test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
   interval: 5s
   timeout: 3s
   retries: 20
@@ -23,118 +23,175 @@ services:
     <<: *python-service
     build:
       context: ./api-gateway
-    ports: ["8080:80"]
+    ports: 
+      - "8080:80"
+      - "8443:443"
+    volumes:
+      - ./api-gateway/ssl:/etc/nginx/ssl:ro
+    environment:
+      - NGINX_WORKERS=${NGINX_WORKERS:-auto}
     depends_on:
       chat-service:            { condition: service_healthy }
       travel-planner-service:  { condition: service_healthy }
       dining-service:          { condition: service_healthy }
       sightseeing-service:     { condition: service_started }
       transport-service:       { condition: service_healthy }
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
 
   user-db:
     image: postgres:15-alpine
     environment:
       POSTGRES_DB: travel
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: app
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
     volumes:
       - dbdata:/var/lib/postgresql/data
-    ports: ["5432:5432"]
+    # ports: ["5432:5432"]  # ⚠️ REMOVED: Don't expose to host (security fix)
+    expose: [5432]  # ✅ Internal access only
     networks: [app-net]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app -d travel || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-      start_period: 10s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app} -d travel || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
-    ports: ["6379:6379"]
+    command: [
+      "redis-server",
+      "--appendonly", "yes",
+      "--appendfsync", "everysec",
+      "--dir", "/data"
+    ]
+    # ports: ["6379:6379"]  # ⚠️ REMOVED: Don't expose to host (security fix)
+    expose: [6379]  # ✅ Internal access only
+    volumes:
+      - redis-data:/data
     networks: [app-net]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-      start_period: 5s
-
-  chat-migrations:
-    build: { context: ./chat-service }
-    working_dir: /app
-    environment: { <<: *db_sync_env }
-    command: sh -lc "echo 'chat startup uses bootstrap DDL — no alembic needed.'"
-    depends_on: { user-db: { condition: service_healthy } }
-    networks: [app-net]
-
-  planner-migrations:
-    build: { context: ./travel-planner-service }
-    working_dir: /app
-    environment: { <<: *db_sync_env }
-    command: sh -lc "echo 'planner startup uses bootstrap DDL — no alembic needed.'"
-    depends_on: { user-db: { condition: service_healthy } }
-    networks: [app-net]
-
-  transport-migrations:
-    build: { context: ./transport-service }
-    working_dir: /app
-    environment: { <<: *db_sync_env }
-    command: sh -lc "echo 'transport uses DB only for optional route logging; bootstrap handled by repo if needed.'"
-    depends_on: { user-db: { condition: service_healthy } }
-    networks: [app-net]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   chat-service:
     <<: *python-service
     build: { context: ./chat-service }
-    env_file: [ ./chat-service/.env ]
+    env_file: 
+      - .env
+      - ./chat-service/.env
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
-      SERVICE_TOKEN: internal-token
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-internal-token}
       PLANNER_URL: http://travel-planner-service:8000
+      MEMORY_SERVICE_URL: http://memory-service:8000
+      MEMO_BASE_URL: http://memory-service:8000
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      CHAT_MODEL_NAME: ${CHAT_MODEL_NAME:-gemini-2.0-flash}
+      EXP_MODEL_NAME: ${EXP_MODEL_NAME:-gemini-2.0-flash}
+      ITIN_MODEL_NAME: ${ITIN_MODEL_NAME:-gemini-2.0-flash}
+      SUM_MODEL_NAME: ${SUM_MODEL_NAME:-gemini-2.0-flash}
+      QUERY_MODEL_NAME: ${QUERY_MODEL_NAME:-gemini-2.0-flash}
     command: >
       sh -lc "uvicorn main:app --host 0.0.0.0 --port 8000 --root-path /chat"
     depends_on:
-      chat-migrations: { condition: service_completed_successfully }
-      redis:           { condition: service_healthy }
+      user-db:                { condition: service_healthy }
+      redis:                  { condition: service_healthy }
       travel-planner-service: { condition: service_healthy }
     healthcheck: *default-healthcheck
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+        delay: 10s
 
   travel-planner-service:
     <<: *python-service
     build: { context: ./travel-planner-service }
-    env_file: [ ./travel-planner-service/.env ]
+    env_file: 
+      - .env
+      - ./travel-planner-service/.env
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
-      SERVICE_TOKEN: internal
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-internal}
       SIGHTSEEING_URL: http://sightseeing-service:8000
       DINING_URL:      http://dining-service:8000
       TRANSPORT_URL:   http://transport-service:8000
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
     depends_on:
-      planner-migrations: { condition: service_completed_successfully }
+      user-db:           { condition: service_healthy }
       redis:             { condition: service_healthy }
       transport-service: { condition: service_healthy }
     healthcheck: *default-healthcheck
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
+        reservations:
+          cpus: '0.25'
+          memory: 512M
 
   transport-service:
     <<: *python-service
     build: { context: ./transport-service }
-    env_file: [ ./transport-service/.env ]
+    env_file: 
+      - .env
+      - ./transport-service/.env
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
     depends_on:
-      transport-migrations: { condition: service_completed_successfully }
-      redis:                { condition: service_healthy }
+      user-db: { condition: service_healthy }
+      redis:   { condition: service_healthy }
     healthcheck: *default-healthcheck
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+        reservations:
+          cpus: '0.1'
+          memory: 256M
 
   sightseeing-service:
     <<: *python-service
     build: { context: ./sightseeing-service }
-    env_file: [ ./sightseeing-service/.env ]
+    env_file: 
+      - .env
+      - ./sightseeing-service/.env
+    environment:
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
     healthcheck: *default-healthcheck
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+        reservations:
+          cpus: '0.1'
+          memory: 256M
 
   dining-service:
     <<: *python-service
@@ -142,13 +199,52 @@ services:
       context: ./dining-service
       dockerfile: Dockerfile
     container_name: dining-service
-    env_file: [ ./dining-service/.env ]
+    env_file: 
+      - .env
+      - ./dining-service/.env
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
     depends_on:
       redis: { condition: service_healthy }
     healthcheck: *default-healthcheck
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+        reservations:
+          cpus: '0.1'
+          memory: 256M
+
+  # memory-service:
+  #   <<: *python-service
+  #   build: { context: ./memory-service }
+  #   env_file: 
+  #     - .env
+  #   environment:
+  #     REDIS_URL: redis://redis:6379/0
+  #     GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+  #     GOOGLE_GEMINI_API_KEY: ${GOOGLE_GEMINI_API_KEY}
+  #   depends_on:
+  #     redis: { condition: service_healthy }
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 15s
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         cpus: '0.5'
+  #         memory: 1G
+  #       reservations:
+  #         cpus: '0.1'
+  #         memory: 256M
 
 networks: { app-net: {} }
-volumes: { dbdata: {} }
+volumes: 
+  dbdata: {}
+  redis-data: {}  # ✅ Added for Redis persistence

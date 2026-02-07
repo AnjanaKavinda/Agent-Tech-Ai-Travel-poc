@@ -58,10 +58,10 @@ grounding_tool = types.Tool(google_search=GoogleSearch())
 # -----------------------------
 # REDUCED from 6 to 2 models to prevent quota exhaustion
 # Strategy: Use stable, well-tested models with better quota limits
-# Priority: gemini-1.5-flash (fast, stable) → gemini-1.5-pro (fallback)
+# Priority: gemini-2.0-flash (fast, stable) → gemini-2.0-flash (fallback)
 _default_fallback_models = [
-    "gemini-1.5-flash",      # Primary: Stable, fast, good quota limits
-    "gemini-1.5-pro",        # Fallback: More capable, use only if primary fails
+    "gemini-2.0-flash",      # Primary: Stable, fast, good quota limits
+    "gemini-2.0-flash",        # Fallback: More capable, use only if primary fails
 ]
 
 # Allow override via environment variable (comma-separated list)

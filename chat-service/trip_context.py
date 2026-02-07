@@ -273,6 +273,9 @@ class ComprehensiveTripContext(BaseModel):
         """
         Return list of missing Phase 1 (essential) fields with friendly prompts.
         
+        SMART LOGIC: Only ask for information that hasn't been provided yet.
+        E.g., if user says "3-day trip", don't ask "how many days?"
+        
         Returns:
             List of dicts with 'field' and 'question' keys
         """
@@ -284,17 +287,35 @@ class ComprehensiveTripContext(BaseModel):
                 "question": "Where would you like to go? 🌍"
             })
         
+        # SMART CHECK: Only ask for duration if BOTH duration_days AND date range are missing
+        # If user said "3-day trip", duration_days is populated, so don't ask again
         if not self.duration_days and not (self.start_date and self.end_date):
             missing.append({
                 "field": "duration",
                 "question": "How many days is your trip? 📅"
             })
         
-        if not self.start_date:
-            missing.append({
-                "field": "start_date",
-                "question": "When does your trip start? 🗓️"
-            })
+        # SMART CHECK: Only ask for start_date if we have duration but not dates
+        # Don't ask for start_date if we don't even have duration yet
+        # ✅ ENHANCED: Also check if user provided a flexible date range (e.g., "flexible in April")
+        # If start_date and end_date span a full month or more, treat it as sufficient
+        has_flexible_date_range = False
+        if self.start_date and self.end_date:
+            # Ensure dates are date objects (not strings) before subtraction
+            start = self.start_date if isinstance(self.start_date, date) else date.fromisoformat(str(self.start_date))
+            end = self.end_date if isinstance(self.end_date, date) else date.fromisoformat(str(self.end_date))
+            date_range_days = (end - start).days
+            # If date range is >= 20 days, it's likely a flexible range like "April" or "Summer"
+            has_flexible_date_range = date_range_days >= 20
+        
+        if not self.start_date and not has_flexible_date_range:
+            if self.duration_days:
+                # We know duration, now ask when
+                missing.append({
+                    "field": "start_date",
+                    "question": "When does your trip start? 🗓️"
+                })
+            # Otherwise, we'll ask for duration first
         
         if not self.budget.total:
             missing.append({
@@ -318,21 +339,21 @@ class ComprehensiveTripContext(BaseModel):
                 "field": "interests",
                 "question": (
                     "What interests you most? (Pick 2-3 or more)\n\n"
-                    "🌿 Nature & Wildlife\n"
-                    "🏛️ Culture & History\n"
-                    "🏖️ Beach & Relaxation\n"
-                    "🥾 Adventure & Hiking\n"
-                    "🍜 Food & Culinary\n"
-                    "📸 Photography\n"
-                    "🎨 Art & Museums\n"
-                    "🎭 Entertainment & Nightlife\n"
-                    "🛍️ Shopping\n"
-                    "💆 Wellness & Spa\n"
-                    "🏃 Sports & Fitness\n"
-                    "👨‍👩‍👧‍👦 Family Activities\n"
-                    "🌅 Scenic Views\n"
-                    "🚂 Local Transportation Experience\n"
-                    "🤝 Meeting Locals"
+                    "🌿 **Nature & Wildlife** - National parks, safaris, bird watching, natural reserves\n"
+                    "🏛️ **Culture & History** - Temples, heritage sites, local traditions, historical landmarks\n"
+                    "🏖️ **Beach & Relaxation** - Coastal escapes, sunset views, water activities\n"
+                    "🥾 **Adventure & Hiking** - Trekking, climbing, outdoor exploration\n"
+                    "🍜 **Food & Culinary** - Local cuisine, street food, cooking classes, food tours\n"
+                    "📸 **Photography** - Scenic viewpoints, golden hour spots, unique landscapes\n"
+                    "🎨 **Art & Museums** - Galleries, exhibitions, cultural centers\n"
+                    "🎭 **Entertainment & Nightlife** - Shows, live music, evening entertainment\n"
+                    "🛍️ **Shopping** - Local markets, crafts, souvenirs, shopping districts\n"
+                    "💆 **Wellness & Spa** - Ayurveda, yoga retreats, meditation, spa treatments\n"
+                    "🏃 **Sports & Fitness** - Active experiences, water sports, fitness activities\n"
+                    "👨‍👩‍👧‍👦 **Family Activities** - Kid-friendly attractions, family experiences\n"
+                    "🌅 **Scenic Views** - Panoramic vistas, sunrise/sunset spots, scenic routes\n"
+                    "🚂 **Local Transportation** - Train journeys, tuk-tuk rides, authentic commutes\n"
+                    "🤝 **Meeting Locals** - Community experiences, home stays, cultural exchanges"
                 )
             })
         
@@ -612,6 +633,7 @@ class ComprehensiveTripContext(BaseModel):
             'origin': 'origin',
             'start_date': 'start_date',
             'end_date': 'end_date',
+            'duration_days': 'duration_days',  # ✅ ADDED - Maps duration_days from extraction to trip_context
             'budget': ('budget', 'total'),
             'budget_currency': ('budget', 'currency'),
             'num_travelers': ('travelers', 'adults'),

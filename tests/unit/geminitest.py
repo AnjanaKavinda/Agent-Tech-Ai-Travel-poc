@@ -24,9 +24,9 @@ async def test_gemini_2x():
         print("❌ google-ai SDK not installed. Run: pip install -U google-ai")
         return
 
-    api_key = "AIzaSyBIqEc4V5-o4GxsrKo3djWYgao6hZZR4oM"
+    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_GENAI_API_KEY") or os.getenv("GOOGLE_GEMINI_API_KEY")
     if not api_key:
-        print("❌ Missing GOOGLE_GENAI_API_KEY or GOOGLE_GEMINI_API_KEY environment variable.")
+        print("❌ Missing GOOGLE_API_KEY, GOOGLE_GENAI_API_KEY or GOOGLE_GEMINI_API_KEY environment variable.")
         return
 
     model_name = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")

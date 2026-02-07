@@ -5,7 +5,7 @@ from typing import Dict, Any, Optional, List
 import google.generativeai as genai
 
 _API_KEY = os.getenv("GOOGLE_GEMINI_API_KEY")
-_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-pro")
+_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 
 if not _API_KEY:
     raise RuntimeError("Missing GOOGLE_GEMINI_API_KEY")

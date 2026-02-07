@@ -73,16 +73,18 @@ async def unhandled_exc_handler(_: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "internal_error"})
 
 # ------------------------------------------------------------------------------
-# Global user state — guarded by per-user locks
+# Global user state — guarded by per-session locks
+# KEY CHANGE: Use (user_id, thread_id) composite key for thread isolation
 # ------------------------------------------------------------------------------
-_global_user_states: Dict[str, Dict[str, Any]] = {}
-_user_locks: Dict[str, asyncio.Lock] = {}
+_global_user_states: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_user_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
 
-def _get_user_lock(user_id: str) -> asyncio.Lock:
-    lock = _user_locks.get(user_id)
+def _get_user_lock(session_key: Tuple[str, str]) -> asyncio.Lock:
+    """Get or create lock for a specific session (user_id, thread_id pair)"""
+    lock = _user_locks.get(session_key)
     if lock is None:
         lock = asyncio.Lock()
-        _user_locks[user_id] = lock
+        _user_locks[session_key] = lock
     return lock
 
 # ------------------------------------------------------------------------------
@@ -510,9 +512,12 @@ def _compute_requested_total_days(req) -> int | None:
 # ------------------------------------------------------------------------------
 async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelPlanResponse:
     user_id = request.user_id
-    lock = _get_user_lock(user_id)
+    thread_id = request.thread_id or "default"  # Default thread if not provided
+    session_key = (user_id, thread_id)  # Composite key for thread isolation
+    
+    lock = _get_user_lock(session_key)
     async with lock:
-        user_state = _global_user_states.get(user_id) or initialize_user_state()
+        user_state = _global_user_states.get(session_key) or initialize_user_state()
         firsttime: bool = bool(user_state.get("firsttime", True))
 
         if firsttime:
@@ -525,8 +530,8 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             remove_experiences_by_city = request.remove_experiences_by_city
             considerations = request.considerations
 
-            logger.info("initial run: user=%s, experiences_countries=%s",
-                        user_id, len(experiences_data or []))
+            logger.info("initial run: user=%s, thread=%s, experiences_countries=%s",
+                        user_id, thread_id, len(experiences_data or []))
 
             location_hierarchy = extract_hierarchy(experiences_data)
             id_map = build_location_ids_hierarchy(experiences_data)
@@ -709,7 +714,7 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             user_state["exp_object"] = new_experiences_data
 
         user_state["firsttime"] = False
-        _global_user_states[user_id] = user_state
+        _global_user_states[session_key] = user_state  # Save with composite key
 
         # enrich restaurants
         dining_service_base_url = os.getenv("DINING_SERVICE_URL")
@@ -737,8 +742,8 @@ async def _manage_day_wise_itinerary_core(request: TravelPlanRequest) -> TravelP
             logger.exception("failed to hydrate itinerary experience objects/images: %s", e)
 
         logger.info(
-            "itinerary built: user=%s days=%s",
-            user_id, len(final_itinerary or {})
+            "itinerary built: user=%s thread=%s days=%s",
+            user_id, thread_id, len(final_itinerary or {})
         )
 
         return TravelPlanResponse(

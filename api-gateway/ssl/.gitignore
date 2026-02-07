@@ -1,0 +1,23 @@
+# SSL Certificate Files
+# These should NEVER be committed to Git
+server.crt
+server.key
+server.csr
+fullchain.pem
+privkey.pem
+chain.pem
+cert.pem
+
+# Self-signed certificate files
+*.crt
+*.key
+*.pem
+*.csr
+*.p12
+*.pfx
+
+# Let's Encrypt directories (if stored locally)
+letsencrypt/
+
+# Note: This directory is already in the main .gitignore,
+# but keeping these patterns here for clarity

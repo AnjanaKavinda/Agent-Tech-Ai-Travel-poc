@@ -176,7 +176,7 @@ class RateLimitedModelFactory:
     def create_model(
         self,
         model_type: str,
-        model_name: str = "models/gemini-2.5-flash",
+        model_name: str = "gemini-2.0-flash",
         temperature: float = 0.7,
         max_retries: int = 3,
         timeout: Optional[int] = None
@@ -262,7 +262,7 @@ _model_factory = RateLimitedModelFactory(rpm_limit=5, cooldown_seconds=60)
 
 def create_rate_limited_model(
     model_type: str,
-    model_name: str = "models/gemini-2.5-flash",
+    model_name: str = "gemini-2.0-flash",
     temperature: float = 0.7,
     max_retries: int = 3,
     timeout: Optional[int] = None

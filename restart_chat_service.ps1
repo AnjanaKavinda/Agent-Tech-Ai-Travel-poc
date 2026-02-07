@@ -31,8 +31,8 @@ Write-Host "   ✅ Cache cleared" -ForegroundColor Green
 Write-Host "`n3️⃣  Verifying updated model configuration..." -ForegroundColor Yellow
 $multiAgentsFile = Join-Path $chatServicePath "multi_agents.py"
 $content = Get-Content $multiAgentsFile -Raw
-if ($content -match "gemini-2.0-flash-exp") {
-    Write-Host "   ✅ Model updated to gemini-2.0-flash-exp" -ForegroundColor Green
+if ($content -match "gemini-2.0-flash") {
+    Write-Host "   ✅ Model updated to gemini-2.0-flash" -ForegroundColor Green
 } else {
     Write-Host "   ❌ WARNING: Model may not be updated!" -ForegroundColor Red
 }
@@ -45,7 +45,7 @@ cd "e:\BraiEvo\Travel agent\Project\Agent-Tech-Ai-Travel-poc"
 & .\.venv\Scripts\Activate.ps1
 
 Write-Host "`n" + "=" * 80 -ForegroundColor Cyan
-Write-Host "🚀 Starting Chat Service - Watch for 'gemini-2.0-flash-exp' in logs" -ForegroundColor Cyan
+Write-Host "🚀 Starting Chat Service - Watch for 'gemini-2.0-flash' in logs" -ForegroundColor Cyan
 Write-Host "=" * 80 + "`n"
 
 cd chat-service

@@ -12,27 +12,95 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import create_react_agent
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError, GraphInterrupt
-
-from langmem.short_term import RunningSummary, summarize_messages
 
 # Setup logger
 logger = logging.getLogger("chat-service.agents")
+
+# Try to import PostgreSQL checkpointer (optional dependency)
+try:
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    POSTGRES_AVAILABLE = True
+    logger.info("✅ PostgreSQL checkpointer package available")
+except ImportError:
+    logger.warning("⚠️  langgraph.checkpoint.postgres not available. Install with: pip install langgraph-checkpoint-postgres")
+    logger.warning("⚠️  Falling back to MemorySaver (conversations will not persist across restarts)")
+    from langgraph.checkpoint.memory import MemorySaver
+    POSTGRES_AVAILABLE = False
+
+from langmem.short_term import RunningSummary, summarize_messages
 
 # Load environment variables with explicit path
 env_path = Path(__file__).parent / '.env'
 load_dotenv(dotenv_path=env_path)
 logger.debug(f"Loaded environment from: {env_path}")
 
-# Initialize checkpointer (in production, use a separate DB)
-checkpointer = InMemorySaver()
+# -------------------------------
+#  CHECKPOINTER (PostgreSQL or Memory fallback)
+# -------------------------------
+# OPTIMIZATION: Use PostgreSQL for persistent conversation history
+# This ensures conversations survive service restarts and enables horizontal scaling
+# Falls back to MemorySaver if PostgreSQL package not installed
+
+# Get PostgreSQL connection string from environment
+POSTGRES_URI = os.getenv(
+    "CHAT_POSTGRES_URI",
+    "postgresql://postgres:postgres@localhost:5432/travel_agent_chat"
+)
+
+# Initialize checkpointer (PostgreSQL or Memory)
+checkpointer = None  # Will be initialized async in main.py startup
+
+async def get_checkpointer():
+    """
+    Get or create the checkpointer (PostgreSQL or Memory fallback).
+    Called during FastAPI startup to ensure DB connection is ready.
+    """
+    global checkpointer
+    if checkpointer is None:
+        if POSTGRES_AVAILABLE:
+            logger.info(f"🔧 Initializing PostgreSQL checkpointer: {POSTGRES_URI.split('@')[1]}")
+            try:
+                checkpointer = AsyncPostgresSaver.from_conn_string(POSTGRES_URI)
+                await checkpointer.setup()  # Create tables if needed
+                logger.info("✅ PostgreSQL checkpointer initialized successfully")
+            except Exception as e:
+                logger.error(f"❌ PostgreSQL checkpointer failed: {e}")
+                logger.warning("⚠️  Falling back to MemorySaver")
+                checkpointer = MemorySaver()
+        else:
+            logger.warning("⚠️  Using MemorySaver (in-memory only, no persistence)")
+            checkpointer = MemorySaver()
+    return checkpointer
 
 from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, manage_day_wise_itinerary, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
 from agent_prompts_schemas import chat_agent_prompt, experience_agent_prompt, itinerary_agent_prompt
 from utility_funcs import add_to_memory_fun
 
 from utility_funcs import generate_follow_up_queries
+
+# Get current date for intelligent date recommendations
+from datetime import datetime
+CURRENT_DATE = datetime.now().strftime("%B %d, %Y")  # e.g., "January 18, 2026"
+CURRENT_YEAR = datetime.now().year  # e.g., 2026
+
+# Initialize Festival Calendar Service for accurate festival dates
+try:
+    from festival_api_integration import FestivalCalendarService
+    festival_service = FestivalCalendarService(api_provider='calendarific')
+    FESTIVAL_SERVICE_AVAILABLE = True
+    logger = logging.getLogger("chat-service.multi_agents")
+    logger.info("✅ Festival Calendar Service initialized")
+except Exception as e:
+    FESTIVAL_SERVICE_AVAILABLE = False
+    logger = logging.getLogger("chat-service.multi_agents")
+    logger.warning(f"⚠️ Festival Calendar Service not available: {e}")
+
+# Format chat agent prompt with current date context
+formatted_chat_agent_prompt = chat_agent_prompt.format(
+    current_date=CURRENT_DATE,
+    current_year=CURRENT_YEAR
+)
 
 
 class GraphState(TypedDict):
@@ -49,10 +117,10 @@ from model_factory import create_rate_limited_model, get_quota_status
 #  MODEL CONFIGURATION FROM ENVIRONMENT VARIABLES
 # -------------------------------
 # Load model names and settings from .env file
-CHAT_MODEL_NAME = os.getenv("CHAT_MODEL_NAME", "models/gemini-2.0-flash-exp")
-EXP_MODEL_NAME = os.getenv("EXP_MODEL_NAME", "models/gemini-2.0-flash-exp")
-ITIN_MODEL_NAME = os.getenv("ITIN_MODEL_NAME", "models/gemini-2.0-flash-exp")
-SUM_MODEL_NAME = os.getenv("SUM_MODEL_NAME", "models/gemini-2.0-flash-exp")
+CHAT_MODEL_NAME = os.getenv("CHAT_MODEL_NAME", "gemini-2.0-flash")
+EXP_MODEL_NAME = os.getenv("EXP_MODEL_NAME", "gemini-2.0-flash")
+ITIN_MODEL_NAME = os.getenv("ITIN_MODEL_NAME", "gemini-2.0-flash")
+SUM_MODEL_NAME = os.getenv("SUM_MODEL_NAME", "gemini-2.0-flash")
 
 # Model temperature settings (can be customized per model)
 CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0.7"))
@@ -194,7 +262,6 @@ def summarize_model_call(state: GraphState):
 
 
 # Itinerary Agent — handles day-wise itinerary + tools
-# OPTIMIZATION: Added error handling for tool failures
 itinerary_agent = create_react_agent(
     model=model_itin,
     tools=[
@@ -204,16 +271,10 @@ itinerary_agent = create_react_agent(
         get_user_profile_data,
         itinerary_agent_response_to_supervisor
     ],
-    pre_model_hook=None,
-    name="itinerary_agent",
     prompt=itinerary_agent_prompt,
-    debug=False,
-    max_iterations=5,  # Prevent infinite loops
-    max_execution_time=120.0  # 2 minute timeout
 )
 
 # Experience Agent — handles experience planning + tools
-# OPTIMIZATION: Added error handling for tool failures
 experience_agent = create_react_agent(
     model=model_exp,
     tools=[
@@ -223,25 +284,15 @@ experience_agent = create_react_agent(
         get_user_profile_data,
         experience_agent_response_to_supervisor
     ],
-    pre_model_hook=None,
-    name="experience_agent",
     prompt=experience_agent_prompt,
-    debug=False,
-    max_iterations=5,  # Prevent infinite loops
-    max_execution_time=120.0  # 2 minute timeout
 )
+
 # -------------------------------
 #  OPTIMIZED CHAT AGENT SETUP (No Redundant Supervisor)
 # -------------------------------
-# OPTIMIZATION: Removed separate "supervisor" node that was causing 2x API overhead.
-# The chat agent now directly handles all interactions with specialized sub-agents.
-# This reduces API calls by ~50% while maintaining all functionality.
-
 # Main chat agent with all tools (replaces supervisor + agent pattern)
-# OPTIMIZATION: Added max_iterations and timeout for reliability
 chat_agent = create_react_agent(
     model=model_chat,
-    prompt=chat_agent_prompt,
     tools=[
         internet_access,
         suggest_experience,
@@ -254,23 +305,21 @@ chat_agent = create_react_agent(
         assign_to_experience_agent,
         assign_to_itinerary_agent
     ],
-    name="chat_agent",
+    prompt=formatted_chat_agent_prompt,  # ✅ Use formatted prompt with current date
     state_schema=GraphState,
-    debug=False,
-    max_iterations=10,  # Allow more iterations for complex conversations
-    max_execution_time=180.0  # 3 minute timeout
 )
 
 
 
 # Compile into an optimized app with direct routing
 # OPTIMIZATION: Direct edge from START -> summarize -> chat_agent (no supervisor overhead)
+# NOTE: create_react_agent returns compiled graphs, we add them as named nodes
 app = (
     StateGraph(GraphState)
-    .add_node(summarize_model_call)
-    .add_node(chat_agent)
-    .add_node(experience_agent)
-    .add_node(itinerary_agent)
+    .add_node("summarize_model_call", summarize_model_call)
+    .add_node("chat_agent", chat_agent)
+    .add_node("experience_agent", experience_agent)
+    .add_node("itinerary_agent", itinerary_agent)
     .add_edge(START, "summarize_model_call")
     .add_edge("summarize_model_call", "chat_agent")  # Direct routing (50% fewer calls)
     .add_edge("experience_agent", "chat_agent")
@@ -286,7 +335,7 @@ logger.info("  ✅ Direct routing to chat agent")
 # -------------------------------
 # 4. INVOKE FUNCTION (with Error Handling)
 # -------------------------------
-async def invoke_agent(message, config_for_this_user):
+async def invoke_agent(message, config_for_this_user, trip_context_summary=None):
     """
     Send a user message into the optimized chat workflow and return the AI's structured response.
     
@@ -300,6 +349,7 @@ async def invoke_agent(message, config_for_this_user):
         message : The user input text.
         config_for_this_user : Runtime configuration for this user, 
                                      including thread ID, preferences, etc.
+        trip_context_summary (str, optional): Summary of trip context already provided (dates, budget, interests, etc.)
 
     Returns:
         tuple: (raw_llm_response, prompt_list)
@@ -313,20 +363,101 @@ async def invoke_agent(message, config_for_this_user):
     logger.debug(f"Config: user={user_id}, thread={thread_id}")
     logger.debug(f"Message: {message[:100]}...")
     
+    # 🗓️ Add verified festival context when user mentions a month or asks about dates
+    enhanced_message = message
+    if FESTIVAL_SERVICE_AVAILABLE:
+        message_lower = message.lower()
+        
+        # Try to extract month/year from message
+        import re
+        month_names = ['january', 'february', 'march', 'april', 'may', 'june',
+                      'july', 'august', 'september', 'october', 'november', 'december']
+        
+        detected_month = None
+        detected_year = CURRENT_YEAR
+        
+        for i, month_name in enumerate(month_names, 1):
+            if month_name in message_lower:
+                detected_month = i
+                break
+        
+        # Also check for date-related queries
+        date_keywords = ['when', 'date', 'recommend going', 'best time', 'travel', 'trip']
+        asking_about_dates = any(keyword in message_lower for keyword in date_keywords)
+        
+        # Fetch festival data if user mentions a month OR asks about dates
+        if detected_month:
+            logger.info(f"🗓️ User mentioned {month_names[detected_month-1]} - fetching verified festival dates...")
+            try:
+                festivals = festival_service.get_festivals_in_month('LK', detected_year, detected_month)
+                if festivals:
+                    festival_context = festival_service.format_for_ai_prompt(festivals)
+                    enhanced_message = f"{message}\n\n{festival_context}\n\n⚠️ CRITICAL: Use ONLY the verified festival dates listed above when recommending dates in {month_names[detected_month-1].title()}. Do NOT guess or state different dates for these festivals."
+                    logger.info(f"✅ Added {len(festivals)} verified festival dates for {month_names[detected_month-1].title()} to context")
+                else:
+                    logger.info(f"No festivals found for {month_names[detected_month-1].title()} {detected_year}")
+            except Exception as e:
+                logger.warning(f"Failed to fetch festival data: {e}")
+            else:
+                logger.info("Could not detect specific month in query")
+    
     # OPTIMIZATION: Wrap in try-except for robust error handling
     try:
         response = await app.ainvoke(
             {
                 "messages": [
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": enhanced_message},
                 ]
             },
             config={"configurable": config_for_this_user},
         )
 
         logger.info(f"✅ Agent workflow completed successfully")
-        raw_llm_response = response['messages'][-1].content
-        logger.debug(f"LLM response: {raw_llm_response[:100]}...")
+        
+        # DEBUG: Log full response to understand what's being returned
+        logger.info(f"🔍 Response structure: {list(response.keys())}")
+        logger.info(f"🔍 Number of messages: {len(response.get('messages', []))}")
+        
+        if response.get('messages'):
+            # Find the last user-facing AI message (chat agent's final response)
+            # Skip internal agent-to-agent communication
+            messages = response['messages']
+            raw_llm_response = ""
+            
+            # Log all messages for debugging
+            for i, msg in enumerate(messages):
+                msg_type = type(msg).__name__
+                content = getattr(msg, 'content', '')
+                logger.info(f"🔍 [{i}] type={msg_type}, content_length={len(content)}, preview={content[:80]}...")
+            
+            # Strategy: Find the LAST AIMessage that doesn't contain internal keywords
+            internal_keywords = ['supervisor', 'experience_agent', 'itinerary_agent', 'tool failed']
+            
+            for msg in reversed(messages):
+                if type(msg).__name__ == 'AIMessage':
+                    content = getattr(msg, 'content', '')
+                    if content and len(content.strip()) > 0:
+                        # Check if this is internal communication
+                        is_internal = any(keyword in content.lower() for keyword in internal_keywords)
+                        
+                        if not is_internal:
+                            raw_llm_response = content
+                            logger.info(f"✅ Found user-facing AI message: {content[:200]}...")
+                            break
+            
+            # If we only found internal messages, use a friendly fallback
+            if not raw_llm_response:
+                logger.warning("⚠️ Only found internal agent messages, using enhanced fallback")
+                # Check if we extracted any trip info
+                if messages and len(messages) > 0:
+                    raw_llm_response = "Great! Let's plan your trip. To create the perfect itinerary, I'd love to know more about your preferences and interests!"
+                else:
+                    raw_llm_response = "I'd be happy to help you plan your trip! Could you tell me more about what you're looking for?"
+        else:
+            logger.warning("⚠️ No messages in response, using fallback")
+            raw_llm_response = "I'm ready to help you plan your trip! Could you tell me more about your preferences?"
+        
+        logger.info(f"🔍 Final LLM response length: {len(raw_llm_response)} characters")
         
     except GraphRecursionError as e:
         # OPTIMIZATION: Handle infinite loops gracefully
@@ -365,7 +496,8 @@ async def invoke_agent(message, config_for_this_user):
         prompt_list = await generate_follow_up_queries(
             message,
             last_reply=raw_llm_response,
-            user_profile="Prefers calm, natural, and relaxing places. Interested in nature, scenic views, and wellness activities."
+            user_profile="Prefers calm, natural, and relaxing places. Interested in nature, scenic views, and wellness activities.",
+            trip_context=trip_context_summary
         )
         logger.info(f"✅ Generated {len(prompt_list)} follow-up prompts")
     except Exception as e:

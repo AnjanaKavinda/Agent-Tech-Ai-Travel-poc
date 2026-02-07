@@ -19,7 +19,7 @@ This is a **daily limit**, not per-minute. The free tier allows only **20 reques
 
 ### ✅ Temporary Fix: Switched to Gemini 1.5 Flash
 
-I've updated all models to use `gemini-1.5-flash` which has higher quotas:
+I've updated all models to use `gemini-2.0-flash` which has higher quotas:
 
 **Files Modified:**
 1. `multi_agents.py` - All 4 models (chat, exp, itin, sum)
@@ -116,13 +116,13 @@ response_cache[cache_key] = result
 **Models in use:**
 ```python
 # multi_agents.py
-model_chat = "gemini-1.5-flash"      # Changed from 2.5
-model_exp = "gemini-1.5-flash"       # Changed from 2.5
-model_itin = "gemini-1.5-flash"      # Changed from 2.5
-summarization_model = "gemini-1.5-flash"  # Changed from 2.5
+model_chat = "gemini-2.0-flash"      # Changed from 2.5
+model_exp = "gemini-2.0-flash"       # Changed from 2.5
+model_itin = "gemini-2.0-flash"      # Changed from 2.5
+summarization_model = "gemini-2.0-flash"  # Changed from 2.5
 
 # utility_funcs.py
-follow_up_model = "gemini-1.5-flash"  # Changed from 2.5
+follow_up_model = "gemini-2.0-flash"  # Changed from 2.5
 ```
 
 ## Monitoring Quota Usage
@@ -143,8 +143,8 @@ python main.py 2>&1 | grep -i "quota\|429\|ResourceExhausted"
 ### 1. Switch Models Immediately
 ```python
 # In multi_agents.py, change all models to:
-model_name="models/gemini-1.5-flash"
-# Or even to gemini-1.5-pro (higher quality, lower quota)
+model_name="gemini-2.0-flash"
+# Or even to gemini-2.0-flash (higher quality, lower quota)
 ```
 
 ### 2. Disable Optional Features
@@ -185,7 +185,7 @@ curl -X POST http://localhost:8006/message \
 
 **Expected logs:**
 ```
-⚠️  Using gemini-1.5-flash due to gemini-2.5-flash quota limits
+⚠️  Using gemini-2.0-flash due to gemini-2.5-flash quota limits
 🔧 Initializing rate-limited models...
 ✅ Chat Service Ready
 ```
@@ -206,7 +206,7 @@ curl -X POST http://localhost:8006/message \
 ## Recommendations
 
 ### Immediate (Today)
-✅ **DONE**: Switched to gemini-1.5-flash
+✅ **DONE**: Switched to gemini-2.0-flash
 - Continue testing with 1.5-flash
 - Monitor daily usage
 
@@ -219,7 +219,7 @@ curl -X POST http://localhost:8006/message \
 1. **Upgrade to paid plan** ($1-2/month is negligible)
 2. Implement comprehensive caching strategy
 3. Monitor usage with alerts
-4. Consider using gemini-1.5-pro for better quality
+4. Consider using gemini-2.0-flash for better quality
 
 ## Support Resources
 
@@ -230,6 +230,6 @@ curl -X POST http://localhost:8006/message \
 
 ---
 
-**Current Status**: ✅ Using gemini-1.5-flash (1,500 req/day)  
+**Current Status**: ✅ Using gemini-2.0-flash (1,500 req/day)  
 **Next Action**: Test service with new configuration  
 **Upgrade Recommended**: Yes, for production deployment

@@ -149,14 +149,16 @@ def populate_config_for_this_user(user_id, config_for_this_user):
 
 
 
-async def generate_follow_up_queries(user_messge, last_reply, user_profile):
+async def generate_follow_up_queries(user_messge, last_reply, user_profile, trip_context=None):
     """
     Generate exactly 4 follow-up queries based on the supervisor's last reply
     and the user's travel-related profile/preferences.
 
     Args:
+        user_messge (str): The user's message
         last_reply (str): The last reply from the supervisor agent
         user_profile (str): User's travel profile/preferences/personality
+        trip_context (str, optional): Current trip planning context (destination, dates, budget, interests already provided)
     
     Returns:
         List[str]: A list of exactly 4 follow-up queries
@@ -164,6 +166,11 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
 
     logger.debug(f"🔄 Generating follow-up queries for message: {user_messge[:50]}...")
 
+    # Build context string
+    context_info = f"user profile data: {user_profile}"
+    if trip_context:
+        context_info += f"\n\ntrip_context_already_provided: {trip_context}"
+    
     # Format the user input
     input_message = {
         'role': 'user',
@@ -171,21 +178,21 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile):
             'text': (
                 f"user_query: {user_messge}\n"
                 f"assistant_response: {last_reply}\n"
-                f"user profile data: {user_profile}"
+                f"{context_info}"
             )
         }]
     }
 
     cache_key = make_cache_key(
         "followups",
-        {"user_message": user_messge, "last_reply": last_reply, "user_profile": user_profile},
+        {"user_message": user_messge, "last_reply": last_reply, "user_profile": user_profile, "trip_context": trip_context or ""},
     )
     cached = _cache.get_json(cache_key)
     if cached is not None:
         return cached
 
     # Get model name from environment variable
-    query_model_name = os.getenv("QUERY_MODEL_NAME", "gemini-2.0-flash-exp")
+    query_model_name = os.getenv("QUERY_MODEL_NAME", "gemini-2.0-flash")
     
     try:
         client = get_query_client()
@@ -316,11 +323,13 @@ def simplify_itinerary(itinerary_dict):
 
 
 
-BASE_URL = "http://0.0.0.0:8005"  # replace with your server URL
+# Service URLs - use Docker service names for inter-service communication
+SIGHTSEEING_SERVICE_URL = os.getenv("SIGHTSEEING_SERVICE_URL", "http://sightseeing-service:8000")
+PLANNER_SERVICE_URL = os.getenv("PLANNER_SERVICE_URL", "http://travel-planner-service:8000")
 
 async def call_suggest_experience(user_id, queries):
     """
-    Call the external `/suggest_experience` API endpoint to retrieve
+    Call the external `/suggest_experiences` API endpoint to retrieve
     personalized experience suggestions for a given user.
 
     This function sends a JSON payload containing the user ID and a list
@@ -336,13 +345,13 @@ async def call_suggest_experience(user_id, queries):
 
     Returns:
         dict:
-            Parsed JSON response from the `/suggest_experience` microservice endpoint
+            Parsed JSON response from the `/suggest_experiences` microservice endpoint
 
     """
     payload = {"user_id": user_id, "queries": queries}
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(f"{BASE_URL}/suggest_experience", json=payload) as response:
+        async with session.post(f"{SIGHTSEEING_SERVICE_URL}/suggest_experiences", json=payload) as response:
             response.raise_for_status()
             return await response.json()
         
@@ -407,7 +416,7 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
     }
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(f"{BASE_URL}/plan_experience", json=payload) as response:
+        async with session.post(f"{PLANNER_SERVICE_URL}/plan_experience", json=payload) as response:
             response.raise_for_status()
             return await response.json()
 
@@ -455,7 +464,7 @@ async def call_manage_day_wise_itinerary(user_id, considerations, user_starting_
         "itinerary_experience_updates": itinerary_experience_updates,
     }
     async with aiohttp.ClientSession() as session:
-        async with session.post(f"{BASE_URL}/manage_day_wise_itinerary", json=payload) as response:
+        async with session.post(f"{PLANNER_SERVICE_URL}/manage_day_wise_itinerary", json=payload) as response:
             response.raise_for_status()
             return await response.json()
 
@@ -464,7 +473,7 @@ async def call_get_updated_state(user_id, user_config):
     payload = {"user_id": user_id}
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(f"{BASE_URL}/get_updated_state", json=payload) as resp:
+        async with session.post(f"{PLANNER_SERVICE_URL}/get_updated_state", json=payload) as resp:
             resp.raise_for_status()
             response = await resp.json()
     logger.debug("✅ Got response from planner service")

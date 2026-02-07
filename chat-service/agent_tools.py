@@ -316,10 +316,10 @@ def internet_access(queries: List[str]) -> str:
 @tool("get_plan_specific_context")
 def get_plan_specific_context(
     config: RunnableConfig,
-    countries_ids=[],
-    regions_ids=[],
-    cities_ids=[],
-    experiences_ids=[],
+    countries_ids: list[str] = [],
+    regions_ids: list[str] = [],
+    cities_ids: list[str] = [],
+    experiences_ids: list[str] = [],
 ) -> str:
     """
     Retrieves a filtered subset of current plan context dataset based on various ID lists.
@@ -398,12 +398,12 @@ def get_plan_specific_context(
 @tool("get_itinerary_specific_context")
 def get_itinerary_specific_context(
     config: RunnableConfig,
-    days_ids= [],
-    block_ids= [],
-    countries_ids= [],
-    regions_ids= [],
-    cities_ids= [],
-    experiences_ids= []
+    days_ids: list[str] = [],
+    block_ids: list[str] = [],
+    countries_ids: list[str] = [],
+    regions_ids: list[str] = [],
+    cities_ids: list[str] = [],
+    experiences_ids: list[str] = []
 ):
     """
     Retrieves a filtered subset of an itinerary dataset based on various ID lists.
@@ -530,16 +530,16 @@ async def suggest_experience(queries: List[str], config: RunnableConfig):
 @tool("plan_experience")
 async def plan_experience(
     config: RunnableConfig,
-    user_preferences=[],
-    considerations=[],
-    add_experiences=[],
-    remove_experiences_ids=[],
-    add_countries=[],
-    remove_countries_ids=[],
-    add_regions=[],
-    remove_regions_ids=[],
-    add_cities=[],
-    remove_cities_ids=[],
+    user_preferences: list[str] = [],
+    considerations: list[str] = [],
+    add_experiences: list[str] = [],
+    remove_experiences_ids: list[str] = [],
+    add_countries: list[str] = [],
+    remove_countries_ids: list[str] = [],
+    add_regions: list[str] = [],
+    remove_regions_ids: list[str] = [],
+    add_cities: list[str] = [],
+    remove_cities_ids: list[str] = [],
     include_accommodations: bool = True,  # Enable by default
 ):
     """
@@ -624,12 +624,12 @@ async def plan_experience(
 @tool("manage_day_wise_itinerary")
 async def manage_day_wise_itinerary(
     config: RunnableConfig,
-    considerations=[],
-    user_starting_locations=[],
-    itinerary_country_updates=[],
-    itinerary_region_updates=[],
-    itinerary_city_updates=[],
-    itinerary_experience_updates=[],
+    considerations: list[str] = [],
+    user_starting_locations: list[str] = [],
+    itinerary_country_updates: list[str] = [],
+    itinerary_region_updates: list[str] = [],
+    itinerary_city_updates: list[str] = [],
+    itinerary_experience_updates: list[str] = [],
 ):
     """
     Create or update a day-wise itinerary for the user.

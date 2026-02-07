@@ -10,7 +10,7 @@ async def test_models():
     client = genai.Client(api_key=api_key)
     
     models_to_test = [
-        "gemini-2.0-flash-exp",
+        "gemini-2.0-flash",
         "gemini-exp-1206", 
         "gemini-2.5-flash",
         "gemini-2.5-pro",
