@@ -147,16 +147,20 @@ def _calculate_meal_recommendations(in_date, out_date) -> Dict[str, int]:
     Calculate the appropriate number of restaurant recommendations per meal type
     based on the duration of stay.
     
-    Logic:
-    - Short stays (1 day): 2-3 options per meal (people might eat out once or twice)
-    - Medium stays (2-3 days): 3-5 options per meal (variety without overwhelming)
-    - Longer stays (4-7 days): 5-8 options per meal (more variety needed)
-    - Extended stays (8+ days): 8-10 options per meal (maximum variety)
+    ✅ PHASE 2 UPDATE: Returns 3x more options to provide multiple choices per meal
     
-    We provide fewer options than total meals to account for:
-    - Repeat visits to favorites
-    - Meals prepared at accommodation
-    - Spontaneous dining choices
+    Logic (Updated for Multiple Options):
+    - Each meal type returns 3 restaurants: 1 primary + 2 alternatives
+    - Short stays (1 day): 9 total options (3 per meal × 3 meals)
+    - Medium stays (2-3 days): 12-15 options per meal (3-5 days × 3 options)
+    - Longer stays (4-7 days): 18-24 options per meal (6-8 days × 3 options)
+    - Extended stays (8+ days): 24-30 options per meal (8-10 days × 3 options)
+    
+    Rationale:
+    - Users get primary recommendation + 2 alternatives
+    - Accounts for dietary restrictions, preferences, location
+    - Transport service can optimize based on route
+    - Users aren't overwhelmed (system selects best 3 per meal)
     """
     try:
         duration_days = (out_date - in_date).days
@@ -168,27 +172,30 @@ def _calculate_meal_recommendations(in_date, out_date) -> Dict[str, int]:
     # Ensure minimum 1 day
     duration_days = max(1, duration_days)
     
-    # Calculate recommendations based on duration
+    # Calculate base recommendations (per meal slot, not total options)
     if duration_days == 1:
-        # 1 day: minimal options (2-3 per meal)
-        per_meal = 3
+        # 1 day: 3 options per meal (was 3)
+        per_meal_slot = 3
     elif duration_days <= 3:
-        # 2-3 days: moderate options (4-5 per meal)
-        per_meal = 5
+        # 2-3 days: 5 options per meal slot (was 5)
+        per_meal_slot = 5
     elif duration_days <= 7:
-        # 4-7 days: good variety (6-8 per meal)
-        per_meal = min(8, 4 + duration_days)
+        # 4-7 days: 6-8 options per meal slot (was 6-8)
+        per_meal_slot = min(8, 4 + duration_days)
     else:
-        # 8+ days: maximum variety (8-10 per meal)
-        per_meal = min(10, 8 + (duration_days - 7) // 3)
+        # 8+ days: 8-10 options per meal slot (was 8-10)
+        per_meal_slot = min(10, 8 + (duration_days - 7) // 3)
     
-    logger.info(f"Duration: {duration_days} days → Recommending {per_meal} restaurants per meal type")
+    # ✅ PHASE 2: Multiply by 3 to provide multiple options (primary + 2 alternatives)
+    per_meal_with_alternatives = per_meal_slot * 3
+    
+    logger.info(f"📊 Duration: {duration_days} days → Recommending {per_meal_with_alternatives} restaurants per meal type (3 options × {per_meal_slot} meal slots)")
     
     return {
-        "breakfast": per_meal,
-        "lunch": per_meal,
-        "dinner": per_meal,
-        "total": per_meal * 3  # Total unique restaurants to fetch
+        "breakfast": per_meal_with_alternatives,
+        "lunch": per_meal_with_alternatives,
+        "dinner": per_meal_with_alternatives,
+        "total": per_meal_with_alternatives * 3  # Total unique restaurants to fetch
     }
 
 # ----------------------------
@@ -204,7 +211,7 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
 
     headers = {
         "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
-        "X-Goog-FieldMask": "places.id,places.displayName,places.location,places.rating,places.types,nextPageToken",
+        "X-Goog-FieldMask": "places.id,places.displayName,places.location,places.rating,places.types,places.photos,nextPageToken",  # ✅ Added photos
     }
 
     out_places: List[Dict[str, Any]] = []
@@ -235,16 +242,41 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
 
         await asyncio.sleep(1.2)
 
+    # ✅ Helper function to build photo URLs
+    def build_photo_urls(photos: List[Dict[str, Any]], max_photos: int = 3) -> List[str]:
+        """Build photo URLs from Google Places API v1 photo objects."""
+        if not photos or not GOOGLE_PLACES_API_KEY:
+            return []
+        
+        urls = []
+        for photo in photos[:max_photos]:
+            if not isinstance(photo, dict):
+                continue
+            
+            photo_name = photo.get("name")
+            if not photo_name:
+                continue
+            
+            # Build media URL with reasonable size constraints
+            url = f"https://places.googleapis.com/v1/{photo_name}/media?maxHeightPx=800&maxWidthPx=800&key={GOOGLE_PLACES_API_KEY}"
+            urls.append(url)
+        
+        return urls
+
     adapted = []
     for p in out_places[: max(limit, 25)]:  # fetch a little extra before ranking/dedupe
         disp = p.get("displayName") or {}
         loc = p.get("location") or {}
+        photos = p.get("photos") or []
+        image_urls = build_photo_urls(photos, max_photos=3)  # ✅ Extract photo URLs
+        
         adapted.append({
             "place_id": p.get("id"),
             "name": disp.get("text"),
             "geometry": {"location": {"lat": loc.get("latitude"), "lng": loc.get("longitude")}},
             "rating": p.get("rating"),
             "types": p.get("types") or [],
+            "images": image_urls,  # ✅ Add images to result
         })
     return adapted
 
@@ -358,6 +390,7 @@ async def _process_city(
         types = r.get("types") or []
         price = "$$"
         pid = r.get("place_id") or ""
+        images = r.get("images") or []  # ✅ Extract images from adapted results
 
         norm = {
             "name": r.get("name", ""),
@@ -374,6 +407,7 @@ async def _process_city(
             "open_hours": open_hours.model_dump() if open_hours else None,
             "description": (det.get("editorial_summary") or {}).get("overview"),
             "details": None,
+            "images": images,  # ✅ Add images to normalized result
         }
         items.append((norm, rating))
 

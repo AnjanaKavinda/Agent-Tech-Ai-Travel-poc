@@ -144,6 +144,10 @@ def _ensure_ops_str(v: Any) -> str:
         return "N/A"
 
 def _build_experience_detail_index(experiences_data: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """
+    Build index of experience details, with BOTH id-based and name-based lookups.
+    This handles cases where LLM uses names instead of IDs in experiences_time_allocation.
+    """
     idx: Dict[str, Dict[str, Any]] = {}
     try:
         for country in experiences_data or []:
@@ -163,17 +167,40 @@ def _build_experience_detail_index(experiences_data: List[Dict[str, Any]]) -> Di
                             if lat is not None and lng is not None:
                                 coords = _norm_coords([lat, lng])
 
-                        idx[exp_id] = {
+                        exp_details = {
                             "experience_id": exp_id,
                             "name": exp.get("name") or exp.get("title") or "Experience",
                             "images": imgs,
                             "coordinates": coords,
+                            "rating": exp.get("rating"),  # ✅ ADD rating
+                            "place_id": exp.get("place_id"),  # ✅ ADD place_id
+                            "map_url": exp.get("map_url"),  # ✅ ADD map_url
+                            "directions_url": exp.get("directions_url"),  # ✅ ADD directions
+                            "operation_hours": exp.get("operation_hours"),  # ✅ ADD hours
+                            "description": exp.get("description"),  # ✅ ADD description
+                            "price": exp.get("price"),  # ✅ ADD price
+                            "address": exp.get("address"),  # ✅ ADD address
+                            "phone": exp.get("phone"),  # ✅ ADD phone
                             "city_id": city.get("id"),
                             "region_id": region.get("id"),
                             "country_id": country.get("id"),
                         }
+                        
+                        # Index by ID
+                        idx[exp_id] = exp_details
+                        
+                        # ✅ Also index by normalized name for LLM-generated references
+                        exp_name = exp_details["name"]
+                        if exp_name and exp_name != "Experience":
+                            normalized_name = exp_name.strip().lower()
+                            # Store under normalized name
+                            idx[normalized_name] = exp_details
+                            # Also store under exact name
+                            idx[exp_name] = exp_details
+                            
     except Exception:
         pass
+    return idx
     return idx
 
 
@@ -211,12 +238,34 @@ def _hydrate_itinerary_experience_objects(
                 if not info:
                     built.append({"experience_id": eid, "name": "Experience", "images": []})
                     continue
-                built.append({
+                # ✅ Build complete experience object with all enriched data
+                exp_obj = {
                     "experience_id": eid,
                     "name": info.get("name") or "Experience",
                     "images": info.get("images") or [],
                     "coordinates": info.get("coordinates") or [],
-                })
+                }
+                # ✅ Add all enriched fields if available
+                if info.get("rating"):
+                    exp_obj["rating"] = info["rating"]
+                if info.get("place_id"):
+                    exp_obj["place_id"] = info["place_id"]
+                if info.get("map_url"):
+                    exp_obj["map_url"] = info["map_url"]
+                if info.get("directions_url"):
+                    exp_obj["directions_url"] = info["directions_url"]
+                if info.get("operation_hours"):
+                    exp_obj["operation_hours"] = info["operation_hours"]
+                if info.get("description"):
+                    exp_obj["description"] = info["description"]
+                if info.get("price"):
+                    exp_obj["price"] = info["price"]
+                if info.get("address"):
+                    exp_obj["address"] = info["address"]
+                if info.get("phone"):
+                    exp_obj["phone"] = info["phone"]
+                
+                built.append(exp_obj)
 
             blk["experiences"] = built
 
@@ -353,15 +402,37 @@ def _experiences_from_candidates(
         time_bound = bool(it.get("time_bound", False))
         fixed_location = bool(it.get("fixed_location", True))
 
-
         raw_imgs = it.get("images") or it.get("image_urls")
         images: List[str] = _normalize_images(raw_imgs, desired=3)
+        
+        # ✅ Extract rating
+        rating = None
+        if it.get("rating") is not None:
+            try:
+                rating = float(it["rating"])
+            except (ValueError, TypeError):
+                rating = None
+        
+        # ✅ Extract place_id and build proper map URL
+        place_id = it.get("place_id")
+        map_url = it.get("map_url")
+        if place_id and not map_url:
+            map_url = f"https://www.google.com/maps/place/?q=place_id:{place_id}"
+        elif not map_url and coords:
+            map_url = f"https://www.google.com/maps/search/?api=1&query={coords[0]},{coords[1]}"
 
         city_entry["experiences"].append({
             "id": exp_id,
             "name": exp_name,
             "description": desc,
             "operation_hours": ops,
+            "rating": rating,  # ✅ ADD rating
+            "place_id": place_id,  # ✅ ADD place_id
+            "map_url": map_url,  # ✅ ADD enhanced map_url
+            "directions_url": it.get("directions_url"),  # ✅ ADD directions
+            "price": it.get("price"),  # ✅ ADD price (for dining)
+            "address": it.get("address"),  # ✅ ADD address
+            "phone": it.get("phone"),  # ✅ ADD phone
             "time_bound": time_bound,
             "fixed_location": fixed_location,
             "coordinates": coords,
@@ -406,6 +477,9 @@ def _fallback_city_order(experiences_data: List[Dict[str, Any]]) -> List[str]:
     return order
 
 def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: str = "City") -> Dict[str, Any]:
+    """
+    Enhanced padding logic: Creates meaningful buffer days instead of generic placeholders.
+    """
     try:
         current = len(day_wise or {})
         if total_days and current < total_days:
@@ -413,45 +487,60 @@ def _pad_to_total_days(day_wise: Dict[str, Any], total_days: int, city_label: st
             for d in range(current + 1, total_days + 1):
                 key = f"Day {d}"
                 day_id = f"day_{d}"
+                
+                # ✅ ENHANCED: Create proper buffer day with context
                 day_wise[key] = {
                     "day_id": day_id,
-                    "title": "Leisure / Flex Day",
-                    "description": "Flexible time for rest or optional activities.",
+                    "title": f"Flexible Day in {city_label}",
+                    "description": f"A buffer day to relax, revisit favorite spots, or explore {city_label} at your own pace. Perfect for shopping, spa visits, or catching up on rest after busy sightseeing days.",
                     "blocks": [{
                         "block_id": f"{day_id}_block_1",
                         "block_name": "morning",
-                        "title": "Leisure morning",
-                        "description": "Free time; explore at your own pace.",
+                        "title": "Leisurely Morning & Late Breakfast",
+                        "description": f"Sleep in and enjoy a relaxed morning at your accommodation. Take your time with breakfast, perhaps trying a local café you noticed earlier. Consider a morning walk through {city_label}'s neighborhoods or parks.",
                         "experiences_time_allocation": {},
                         "experiences": [],
-                        "reason": "Pad to requested total days.",
+                        "reason": "Rest and flexibility after active days",
                         "country_id": "country_01",
                         "region_id": "region_01",
                         "city_id": "city_01",
                     }, {
                         "block_id": f"{day_id}_block_2",
                         "block_name": "afternoon",
-                        "title": "Optional sightseeing",
-                        "description": "Choose any site of interest or relax.",
+                        "title": "Personal Time & Shopping",
+                        "description": f"Use this afternoon for personal preferences: shop for souvenirs at local markets, revisit a favorite attraction, get a massage or spa treatment, or simply relax. Lunch at a restaurant you've been wanting to try in {city_label}.",
                         "experiences_time_allocation": {},
                         "experiences": [],
-                        "reason": "Pad to requested total days.",
+                        "reason": "Personal exploration and shopping opportunity",
                         "country_id": "country_01",
                         "region_id": "region_01",
                         "city_id": "city_01",
                     }, {
                         "block_id": f"{day_id}_block_3",
                         "block_name": "evening",
-                        "title": "Dinner & wind down",
-                        "description": "Enjoy dinner and plan the next day.",
+                        "title": f"Farewell Evening in {city_label}",
+                        "description": f"Enjoy a special dinner at one of {city_label}'s top-rated restaurants. Take a final evening stroll through your favorite area to soak in the atmosphere and capture last photos. Perhaps visit an evening market or enjoy local nightlife.",
                         "experiences_time_allocation": {},
                         "experiences": [],
-                        "reason": "Pad to requested total days.",
+                        "reason": "Memorable conclusion with flexibility",
+                        "country_id": "country_01",
+                        "region_id": "region_01",
+                        "city_id": "city_01",
+                    }, {
+                        "block_id": f"{day_id}_block_4",
+                        "block_name": "night",
+                        "title": "Rest & Preparation",
+                        "description": "Return to your accommodation for a restful night. If departing soon, organize belongings and prepare for upcoming travel. Ensure adequate rest for next day's activities or departure.",
+                        "experiences_time_allocation": {},
+                        "experiences": [],
+                        "reason": "Rest and practical preparation",
                         "country_id": "country_01",
                         "region_id": "region_01",
                         "city_id": "city_01",
                     }]
                 }
+                logger.info(f"✅ Created enhanced buffer day: {key}")
+                
     except Exception as e:
         logger.exception("failed to pad itinerary days: %s", e)
     return day_wise

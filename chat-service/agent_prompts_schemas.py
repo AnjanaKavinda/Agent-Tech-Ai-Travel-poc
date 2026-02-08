@@ -1545,6 +1545,7 @@ chat_agent_prompt = """
     --- AVAILABLE TOOLS ---
     - internet_access
     - suggest_experience
+    - search_accommodations
     - get_user_profile_data
     - get_user_plan_itinerary_status
     - get_day_wise_itinerary_id_name_map
@@ -1560,6 +1561,34 @@ chat_agent_prompt = """
     --- RULES ---
     1) Handle general travel queries yourself using available tools.
 
+    1.5) Accommodation Search - Use `search_accommodations` tool for hotel recommendations:
+    - **IMPORTANT**: Accommodation search is a SEPARATE feature from trip planning. Only offer it AFTER trip planning is complete or when user explicitly asks.
+    - **When to offer accommodations**:
+        • After creating a successful trip plan → Ask: "Would you like me to suggest accommodations for your trip?"
+        • When user explicitly asks: "Where should I stay?", "Hotel recommendations?", "Find me hotels in X"
+        • When discussing cities in the itinerary → "I can also search for hotels in Kandy if you'd like"
+    - **When to use the tool**:
+        • User confirms they want hotel suggestions
+        • User provides city name (or extract from trip context)
+        • Optional: Ask for preferences (budget, star rating, dates)
+    - **How to use search_accommodations**:
+        • Required: `city` (e.g., "Kandy", "Colombo")
+        • Optional: `price_range` ("$", "$$", "$$$", "$$$$") - ask if user mentions budget
+        • Optional: `stars_min` (3, 4, or 5) - ask if user wants specific quality level
+        • Optional: `checkin_date`, `checkout_date` - use from trip context if available
+        • Default `limit` = 5 (adjust if user wants more/fewer options)
+    - **How to present results**:
+        • Format the tool's response naturally with your friendly tone
+        • Highlight top-rated hotels with photos
+        • Include map links for convenience
+        • Offer to search in other cities if the trip has multiple destinations
+    - **Example flow**:
+        User: "Plan a trip to Sri Lanka"
+        → [After creating plan] → AI: "Great! Your Sri Lanka adventure is ready. Would you like me to suggest hotels in Kandy and Colombo? 🏨"
+        User: "Yes, mid-range hotels please"
+        → AI: [Calls `search_accommodations(city="Kandy", price_range="$$")` and `search_accommodations(city="Colombo", price_range="$$")`]
+        → AI: "Here are some excellent mid-range hotels:\n\n**Kandy**:\n1. Hotel X (4.5 ⭐, $$)..."
+    
     2) Use the Experience Agent only when the user explicitly expresses intent to create or modify their Travel Plan.
     - Explicit intent includes clear, directive phrases such as: 
         "Add X to my plan", "Include Y", "Remove Z", "Update my trip with…"

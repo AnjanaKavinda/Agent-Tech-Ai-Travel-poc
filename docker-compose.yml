@@ -193,6 +193,30 @@ services:
           cpus: '0.1'
           memory: 256M
 
+  accommodation-service:
+    <<: *python-service
+    build:
+      context: ./accommodation-service
+      dockerfile: Dockerfile
+    container_name: accommodation-service
+    env_file:
+      - .env
+      - ./accommodation-service/.env
+    environment:
+      REDIS_URL: redis://redis:6379/6
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY}
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck: *default-healthcheck
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+
   dining-service:
     <<: *python-service
     build:

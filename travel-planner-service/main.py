@@ -398,11 +398,15 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
 
         score = float(r.get("score") or rating or 0.0)
 
+        # ✅ Extract images from sightseeing service response
+        images = r.get("images") or []
+
         meta = compact_dict({
             "place_id": place_id,
             "map_url": r.get("map_url"),
             "directions_url": r.get("directions_url"),
             "types_raw": r.get("types"),
+            "images": images,  # ✅ Add images to meta
             "raw": r,
         })
 
@@ -416,6 +420,7 @@ def _normalize_sight_items(raw: Any, city: str) -> List[Dict[str, Any]]:
             "tags": tags,
             "lat": lat,
             "lng": lng,
+            "images": images,  # ✅ Also add to top level for easy access
             "meta": meta,
         })
 
@@ -541,14 +546,80 @@ def _build_transport_candidates(
         lat = ll[0] if ll else None
         lng = ll[1] if ll else None
         tags_lower = [str(t).lower() for t in (r.get("tags") or [])]
+        
+        # Extract images from various possible locations
+        images = []
+        raw_r = meta.get("raw") or {}
+        if meta.get("images") and isinstance(meta.get("images"), list):
+            images = meta["images"][:3]
+        elif r.get("images") and isinstance(r.get("images"), list):
+            images = r["images"][:3]
+        elif raw_r.get("photos") and isinstance(raw_r.get("photos"), list):
+            # Google Places API format
+            images = [p.get("url") or p.get("photo_reference") for p in raw_r.get("photos", [])[:3]]
+            images = [img for img in images if img]  # Remove None values
+        elif meta.get("image_url"):
+            images = [meta["image_url"]]
+        elif raw_r.get("image_url"):
+            images = [raw_r["image_url"]]
+        
+        # Get place_id for Maps URL
+        place_id = meta.get("place_id") or r.get("place_id")
+        map_url = meta.get("map_url") or meta.get("maps") or r.get("map_url")
+        
+        # Generate Maps URL if we have place_id but no map_url
+        if place_id and not map_url:
+            map_url = f"https://www.google.com/maps/place/?q=place_id:{place_id}"
+        elif not map_url and lat and lng:
+            # Fallback to coordinates
+            map_url = f"https://www.google.com/maps/search/?api=1&query={lat},{lng}"
+        
+        # Extract other enriched data
+        description = (
+            r.get("description") or
+            meta.get("description") or 
+            meta.get("details") or
+            raw_r.get("description") or
+            raw_r.get("editorial_summary", {}).get("overview") or
+            ""
+        )
+        
+        operation_hours = (
+            r.get("operation_hours") or
+            meta.get("operation_hours") or
+            meta.get("open_hours") or
+            raw_r.get("opening_hours", {}).get("weekday_text") or
+            raw_r.get("current_opening_hours", {}).get("weekday_text")
+        )
+        
+        # Get rating
+        rating = None
+        if r.get("rating") is not None:
+            try:
+                rating = float(r["rating"])
+            except (ValueError, TypeError):
+                pass
+        elif r.get("score") is not None:
+            try:
+                rating = float(r["score"])
+            except (ValueError, TypeError):
+                pass
+        
         return {
-            "id": r.get("id") or meta.get("place_id") or r.get("title"),
+            "id": r.get("id") or place_id or r.get("title"),
             "title": r.get("title"),
-            "rating": float(r.get("rating") or r.get("score") or 0.0) if (r.get("rating") or r.get("score")) is not None else None,
+            "rating": rating,
             "lat": lat,
             "lng": lng,
             "tags": tags_lower,
-            "map_url": meta.get("map_url") or meta.get("maps") or r.get("map_url"),
+            "images": images,  # ✅ Now includes extracted images
+            "place_id": place_id,  # ✅ Explicit place_id
+            "description": description[:500] if description else "",  # ✅ Truncate long descriptions
+            "operation_hours": operation_hours,  # ✅ Operating hours
+            "price": r.get("price") or meta.get("price"),  # ✅ Price (mainly for dining)
+            "phone": meta.get("phone") or raw_r.get("formatted_phone_number"),  # ✅ Contact
+            "address": meta.get("address") or raw_r.get("formatted_address"),  # ✅ Address
+            "map_url": map_url,
             "directions_url": meta.get("directions_url") or r.get("directions_url"),
             "dwell_min": int(r.get("dwell_min") or meta.get("dwell_min") or (60 if "dining" in tags_lower else 90)),
             "meta": meta,

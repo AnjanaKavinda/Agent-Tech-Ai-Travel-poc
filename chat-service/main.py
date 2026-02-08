@@ -123,6 +123,7 @@ class ChatResponse(BaseModel):
 # -----------------------------
 try:
     from multi_agents import invoke_agent as _base_invoke_agent
+    from agent_tools import get_and_clear_plan_data
     
     async def _invoke_agent(user_id: str, message: str, state: Dict[str, Any], planner_call):
         """Wrapper to match the multi_agents.invoke_agent signature."""
@@ -1452,6 +1453,15 @@ async def message(
         },
     }
 
+    # Retrieve plan data from tool storage if available
+    plan_data = agent_result.get("plan")
+    if not plan_data:
+        # Check if plan was created by a tool and stored in global storage
+        stored_plan = get_and_clear_plan_data(thread_id, user_id)
+        if stored_plan:
+            plan_data = stored_plan
+            logger.info(f"📦 Retrieved plan from tool storage: {len(stored_plan.get('itinerary', []))} activities")
+
     return ChatResponse(
         user_id=user_id,
         thread_id=thread_id,
@@ -1462,7 +1472,7 @@ async def message(
         trip_context=trip_context_summary,
         trip_context_complete=ready_for_planning,
         completion_percentage=completion_percentage,
-        plan=agent_result.get("plan"),
+        plan=plan_data,
         suggestions=_suggestions,
         meta=response_meta,
         # Duplicate fields removed - only response_text now

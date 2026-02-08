@@ -1,7 +1,7 @@
 from langchain_core.runnables import RunnableConfig
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from agent_prompts_schemas import ManageDayWiseItinerarySchema, PlanExperienceSchema, PastConversationContextSchema, SearchQueriesSchema, SearchQueriesSchema, ItineraryContextSchema, ExperienceContextSchema
-from utility_funcs import call_plan_experience, call_suggest_experience, search_memory_fun, simplify_experiences, simplify_itinerary
+from utility_funcs import call_plan_experience, call_suggest_experience, search_memory_fun, simplify_experiences, simplify_itinerary, call_search_accommodations
 from langgraph.types import Send
 from typing import Annotated
 from langchain_core.tools import tool, InjectedToolCallId
@@ -11,6 +11,10 @@ from langgraph.types import Command
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Global storage for plan data created by tools
+# Key: thread_id, Value: plan data
+_plan_storage: Dict[str, Dict[str, Any]] = {}
 
 def create_handoff_tool_sub_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
     """
@@ -617,6 +621,20 @@ async def plan_experience(
             logger.error(f"❌ Plan creation failed: {error_msg}")
             return error_msg
         
+        # Store the full plan data in global storage for retrieval by main handler
+        # This allows the API response to include the complete itinerary
+        if isinstance(resposne, dict) and 'itinerary' in resposne:
+            # Use user_id as key since thread_id isn't available in trip_context
+            # The main handler will try both thread_id and user_id
+            storage_key = user_id
+            _plan_storage[storage_key] = {
+                "itinerary": resposne.get('itinerary', []),
+                "accommodations": resposne.get('accommodations', []),
+                "accommodation_summary": resposne.get('accommodation_summary'),
+                "errors": resposne.get('errors', {})
+            }
+            logger.info(f"💾 Stored plan data for user_id={user_id}, activities={len(resposne.get('itinerary', []))}")
+        
         # Build comprehensive response
         response_parts = [resposne.get('summarized_experience_response', '')]
         
@@ -640,6 +658,178 @@ async def plan_experience(
         return f"An error occurred: {str(e)}"
 
 
+def get_and_clear_plan_data(thread_id: str, user_id: str = None) -> Optional[Dict[str, Any]]:
+    """
+    Retrieve and remove plan data from storage.
+    Called by the main handler after the agent workflow completes.
+    
+    Args:
+        thread_id: The thread/conversation identifier
+        user_id: The user identifier (fallback if thread_id not found)
+    
+    Returns:
+        Plan data dict if available, None otherwise
+    """
+    # Try thread_id first, then user_id
+    plan = _plan_storage.pop(thread_id, None)
+    if not plan and user_id:
+        plan = _plan_storage.pop(user_id, None)
+    return plan
+
+
+# ==============================================================================
+# ACCOMMODATION SEARCH TOOL
+# ==============================================================================
+
+@tool("search_accommodations")
+async def search_accommodations(
+    city: Annotated[
+        str,
+        "City name to search for accommodations (e.g., 'Kandy', 'Colombo')"
+    ],
+    price_range: Annotated[
+        Optional[str],
+        "Price range filter: '$' (budget), '$$' (mid-range), '$$$' (luxury), '$$$$' (ultra-luxury). Leave empty for all prices."
+    ] = None,
+    stars_min: Annotated[
+        Optional[int],
+        "Minimum star rating (3, 4, or 5). Leave empty for all ratings."
+    ] = None,
+    checkin_date: Annotated[
+        Optional[str],
+        "Check-in date in YYYY-MM-DD format (optional)"
+    ] = None,
+    checkout_date: Annotated[
+        Optional[str],
+        "Check-out date in YYYY-MM-DD format (optional)"
+    ] = None,
+    guests: Annotated[
+        int,
+        "Number of guests (default: 2)"
+    ] = 2,
+    limit: Annotated[
+        int,
+        "Maximum number of results to return (default: 5)"
+    ] = 5
+) -> str:
+    """
+    Search for hotels and accommodations in a specific city using Google Places API.
+    
+    Returns detailed accommodation information including:
+    - Hotel names and ratings
+    - Photo URLs (up to 3 per hotel)
+    - Price levels ($ to $$$$)
+    - Addresses and contact information
+    - Google Maps links
+    
+    Use this tool when:
+    - User asks for hotel recommendations
+    - User wants accommodation suggestions for their trip
+    - User needs to find places to stay
+    - After creating a trip plan, offer to find accommodations
+    
+    Important: This is a SEPARATE feature from trip planning. Only use when user
+    explicitly requests accommodation information or after trip plan is complete.
+    """
+    logger.info(f"🏨 Tool: search_accommodations called | city: {city} | price: {price_range} | stars: {stars_min}+")
+    
+    try:
+        # Call the accommodation service
+        result = await call_search_accommodations(
+            city=city,
+            checkin_date=checkin_date,
+            checkout_date=checkout_date,
+            guests=guests,
+            price_range=price_range,
+            stars_min=stars_min,
+            limit=limit
+        )
+        
+        # Check for errors
+        if "error" in result:
+            error_msg = result.get("message", result["error"])
+            logger.error(f"❌ Accommodation search failed: {error_msg}")
+            
+            # Provide helpful error messages
+            if "connection" in error_msg.lower():
+                return (
+                    f"❌ I'm having trouble connecting to the accommodation service. "
+                    f"This might be temporary. Please try again in a moment."
+                )
+            elif "api" in error_msg.lower() or "key" in error_msg.lower():
+                return (
+                    f"❌ The accommodation service is not fully configured yet. "
+                    f"I can help you with trip planning, sightseeing, dining, and transport recommendations. "
+                    f"For accommodations, you may want to check Booking.com or Hotels.com directly."
+                )
+            else:
+                return f"❌ Unable to search accommodations: {error_msg}"
+        
+        # Format the results
+        results = result.get("results", [])
+        total_found = result.get("total_found", len(results))
+        
+        if not results:
+            return (
+                f"🔍 I couldn't find any accommodations in {city} matching your criteria. "
+                f"Try adjusting your filters (price range or star rating) or search in a nearby city."
+            )
+        
+        # Build formatted response
+        response_parts = [
+            f"🏨 **Accommodation Options in {city}**",
+            f"Found {len(results)} options (out of {total_found} total):\n"
+        ]
+        
+        for idx, hotel in enumerate(results, 1):
+            name = hotel.get("name", "Unknown Hotel")
+            rating = hotel.get("rating", 0)
+            rating_count = hotel.get("user_rating_count", 0)
+            price_level = hotel.get("price_level", "N/A")
+            address = hotel.get("address", "Address not available")
+            map_url = hotel.get("map_url", "")
+            phone = hotel.get("phone", "")
+            website = hotel.get("website", "")
+            images = hotel.get("images", [])
+            
+            # Format rating display
+            stars = "⭐" * int(rating) if rating else "No rating"
+            rating_display = f"{rating:.1f}/5.0 ({rating_count} reviews)" if rating else "No rating yet"
+            
+            hotel_info = [
+                f"\n**{idx}. {name}**",
+                f"   📍 {address}",
+                f"   {stars} {rating_display}",
+                f"   💰 Price: {price_level}",
+            ]
+            
+            if phone:
+                hotel_info.append(f"   📞 {phone}")
+            if website:
+                hotel_info.append(f"   🌐 Website: {website}")
+            if map_url:
+                hotel_info.append(f"   🗺️ View on Maps: {map_url}")
+            if images:
+                hotel_info.append(f"   📸 {len(images)} photo(s) available")
+            
+            response_parts.extend(hotel_info)
+        
+        # Add helpful footer
+        response_parts.append(
+            f"\n💡 **Tip**: Click the map links to see exact locations and explore nearby amenities. "
+            f"You can also call the hotels directly using the phone numbers provided."
+        )
+        
+        return "\n".join(response_parts)
+        
+    except Exception as e:
+        logger.error(f"❌ Unexpected error in search_accommodations tool: {e}")
+        return (
+            f"❌ An unexpected error occurred while searching for accommodations. "
+            f"Please try again or let me help you with other aspects of your trip planning."
+        )
+
+
 # ==============================================================================
 # DEPRECATED: manage_day_wise_itinerary tool - Endpoint removed in v1.3.0
 # Use plan_experience tool instead for creating/updating itineraries
@@ -649,5 +839,7 @@ async def plan_experience(
 #     """DEPRECATED - Use plan_experience instead"""
 #     pass
 # ==============================================================================
+
+
 
 

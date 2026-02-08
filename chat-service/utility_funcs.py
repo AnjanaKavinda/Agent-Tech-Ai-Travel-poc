@@ -423,8 +423,13 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
     
     # Extract budget
     budget = None
-    if hasattr(trip_context, 'budget') and trip_context.budget and hasattr(trip_context.budget, 'total'):
-        budget = float(trip_context.budget.total)
+    if hasattr(trip_context, 'budget') and trip_context.budget:
+        if hasattr(trip_context.budget, 'total') and trip_context.budget.total is not None:
+            try:
+                budget = float(trip_context.budget.total)
+            except (ValueError, TypeError):
+                logger.warning(f"Could not convert budget.total to float: {trip_context.budget.total}")
+                budget = None
     
     # Build prefs from interests and preferences
     prefs = {}
@@ -468,8 +473,16 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
                 if hasattr(trip_context, 'duration_days') and trip_context.duration_days:
                     duration_days = trip_context.duration_days
                 elif trip_context.start_date and trip_context.end_date:
-                    delta = trip_context.end_date - trip_context.start_date
-                    duration_days = delta.days + 1  # inclusive
+                    try:
+                        # Ensure dates are date objects, not strings
+                        from datetime import date as date_type
+                        start = trip_context.start_date if isinstance(trip_context.start_date, date_type) else date_type.fromisoformat(str(trip_context.start_date))
+                        end = trip_context.end_date if isinstance(trip_context.end_date, date_type) else date_type.fromisoformat(str(trip_context.end_date))
+                        delta = end - start
+                        duration_days = delta.days + 1  # inclusive
+                    except (ValueError, TypeError, AttributeError) as e:
+                        logger.warning(f"Could not calculate duration from dates: {e}")
+                        duration_days = 3  # fallback
                 
                 summary = f"✅ Created a {duration_days}-day itinerary for {destination} with {itinerary_count} activities!"
                 
@@ -548,3 +561,102 @@ async def search_memory_fun(queries: List[str], user_id: str, thread_id: str, to
         except Exception as e:
             logger.error(f"❌ Memory service error (search): {e}")
             return {"error": str(e), "results": []}
+
+
+async def call_search_accommodations(
+    city: str,
+    checkin_date: Optional[str] = None,
+    checkout_date: Optional[str] = None,
+    guests: int = 2,
+    price_range: Optional[str] = None,
+    stars_min: Optional[int] = None,
+    limit: int = 5
+) -> Dict[str, Any]:
+    """
+    Search for accommodations in a given city using the accommodation service.
+    
+    Args:
+        city (str): City name to search in
+        checkin_date (str, optional): Check-in date (YYYY-MM-DD format)
+        checkout_date (str, optional): Check-out date (YYYY-MM-DD format)
+        guests (int): Number of guests (default: 2)
+        price_range (str, optional): "$", "$$", "$$$", or "$$$$"
+        stars_min (int, optional): Minimum star rating (3, 4, or 5)
+        limit (int): Maximum number of results (default: 5)
+    
+    Returns:
+        dict: Response from accommodation service with hotel listings
+        {
+            "city": str,
+            "results": [
+                {
+                    "name": str,
+                    "images": [str],
+                    "rating": float,
+                    "price_level": str,
+                    "address": str,
+                    "map_url": str,
+                    ...
+                }
+            ],
+            "total_found": int
+        }
+    """
+    ACCOMMODATION_SERVICE_URL = os.getenv("ACCOMMODATION_SERVICE_URL", "http://accommodation-service:8006")
+    endpoint = f"{ACCOMMODATION_SERVICE_URL}/search"
+    
+    payload = {
+        "city": city,
+        "guests": guests,
+        "limit": limit
+    }
+    
+    # Add optional parameters if provided
+    if checkin_date:
+        payload["checkin_date"] = checkin_date
+    if checkout_date:
+        payload["checkout_date"] = checkout_date
+    if price_range:
+        payload["price_range"] = price_range
+    if stars_min:
+        payload["stars_min"] = stars_min
+    
+    logger.info(f"🏨 Searching accommodations: {city} | price: {price_range} | stars: {stars_min}+ | limit: {limit}")
+    
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)  # Longer timeout for API calls
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(endpoint, json=payload) as response:
+                if response.status == 200:
+                    result = await response.json()
+                    result_count = len(result.get("results", []))
+                    logger.info(f"✅ Found {result_count} accommodations in {city}")
+                    return result
+                else:
+                    error_text = await response.text()
+                    logger.error(f"❌ Accommodation service error ({response.status}): {error_text}")
+                    return {
+                        "error": f"HTTP {response.status}",
+                        "city": city,
+                        "results": [],
+                        "total_found": 0,
+                        "message": error_text
+                    }
+    except aiohttp.ClientError as e:
+        logger.error(f"❌ Accommodation service connection error: {e}")
+        return {
+            "error": "connection_failed",
+            "city": city,
+            "results": [],
+            "total_found": 0,
+            "message": str(e)
+        }
+    except Exception as e:
+        logger.error(f"❌ Unexpected error calling accommodation service: {e}")
+        return {
+            "error": "unexpected_error",
+            "city": city,
+            "results": [],
+            "total_found": 0,
+            "message": str(e)
+        }

@@ -992,6 +992,112 @@ You must return a valid JSON object using the following structure:
 
 ---
 
+## ⏰ TIME-BASED ACTIVITY ALLOCATION RULES
+
+### Morning Block (6:00 AM - 12:00 PM)
+**Energy Level**: HIGH  
+**Best Activities**:
+- ✅ Sunrise viewpoints & photography spots
+- ✅ Temples, religious sites & spiritual experiences (less crowded early)
+- ✅ Markets, local morning life, street food tours
+- ✅ Nature activities: hiking, gardens, wildlife spotting
+- ✅ Physical activities requiring high energy
+- ✅ Breakfast at accommodation (mention in description)
+
+**Avoid**: Heavy indoor museums, nightlife venues, sunset spots
+
+**Dining**: Breakfast usually at accommodation (mention in narrative)
+
+---
+
+### Afternoon Block (12:00 PM - 5:00 PM)
+**Energy Level**: MODERATE (post-lunch dip consideration)  
+**Best Activities**:
+- ✅ Museums & cultural centers (air-conditioned comfort)
+- ✅ Shopping districts & craft centers
+- ✅ Tea/coffee plantations, cooking classes
+- ✅ Leisurely boat rides, scenic drives
+- ✅ **MANDATORY: Lunch dining experience** (12:30-14:00 window)
+
+**Avoid**: Strenuous hiking, sunrise activities, evening-only venues
+
+**Dining**: **MUST include lunch** from `dining_context` or generic "Lunch at local restaurant" placeholder
+
+---
+
+### Evening Block (5:00 PM - 9:00 PM)
+**Energy Level**: MODERATE-HIGH (refreshed after afternoon rest)  
+**Best Activities**:
+- ✅ Sunset viewpoints & golden hour photography
+- ✅ Evening markets & street food exploration
+- ✅ Cultural performances (dance, music shows)
+- ✅ Riverside/lakeside walks, evening strolls
+- ✅ Relaxed sightseeing with cooler weather
+- ✅ **MANDATORY: Dinner dining experience** (19:00-21:00 window)
+
+**Avoid**: Early morning activities, sites that close before 6 PM
+
+**Dining**: **MUST include dinner** from `dining_context` or generic "Dinner at local restaurant" placeholder
+
+---
+
+### Night Block (9:00 PM - 12:00 AM)
+**Energy Level**: LOW (winding down for rest)  
+**Best Activities**:
+- ✅ **MANDATORY: Return to accommodation** (always mention by name if provided)
+- ✅ Light evening strolls near hotel
+- ✅ Hotel spa/wellness facilities
+- ✅ Evening drinks at hotel bar or nearby
+- ✅ Preparation for next day
+
+**Avoid**: Active sightseeing, new explorations, long-distance travel
+
+**Accommodation**: **MUST mention accommodation return** - use name from `accommodation_context` or generic "Return to your hotel"
+
+---
+
+## 🍽️ DINING INTEGRATION (CRITICAL)
+
+1. **Lunch Slot (Afternoon Block)**:
+   - **MANDATORY** in every full day's afternoon block
+   - Time window: 12:30 PM - 2:00 PM
+   - If `dining_context` provided: Select lunch-appropriate restaurant
+   - If not provided: Add "Lunch at a local restaurant" with generic placeholder
+   - Include in `experiences_time_allocation` as: `"dining_exp_id": "1.5 hours lunch"` OR as block description
+
+2. **Dinner Slot (Evening Block)**:
+   - **MANDATORY** in every day's evening block
+   - Time window: 7:00 PM - 9:00 PM
+   - If `dining_context` provided: Select dinner-appropriate restaurant
+   - If not provided: Add "Dinner at a local restaurant" with generic placeholder
+   - Include in `experiences_time_allocation` as: `"dining_exp_id": "2 hours dinner"` OR as block description
+
+3. **Breakfast Reference (Morning Block)**:
+   - Mention in morning block description: "After breakfast at [Accommodation Name], begin your day..."
+   - Not counted as separate experience unless special breakfast experience provided
+
+---
+
+## 🏨 ACCOMMODATION INTEGRATION (CRITICAL)
+
+1. **Every Night Block MUST**:
+   - Reference accommodation by name if `accommodation_context` provided
+   - Examples:
+     * "Return to [Cinnamon Citadel Kandy] for a restful night"
+     * "Evening at [Earl's Regency Hotel] with spa facilities available"
+     * "Back to your accommodation to relax and recharge"
+   - **NEVER** use generic "Relaxed Evening" without mentioning accommodation
+
+2. **Morning Blocks Can**:
+   - Reference accommodation for breakfast context
+   - "After breakfast at [Hotel Name], embark on..."
+
+3. **If No Accommodation Context**:
+   - Use generic: "Return to your hotel/accommodation for rest"
+   - But still make it specific to location: "Back to your accommodation in [City Center] area"
+
+---
+
 ## 🛠 ITINERARY CONSTRUCTION RULES
 
 1. Day numbering starts from `city_days_context.arrival`. Continue sequentially.  
@@ -999,15 +1105,11 @@ You must return a valid JSON object using the following structure:
 3. Each day must have a **title** and **description** summarizing its theme.  
 4. Each block must have a **title**, **description**, **reason**, and **experiences_time_allocation**.  
    - Instead of listing only IDs, provide a mapping of `{ experience_id: "natural-language time allocation" }`.  
-   - Time allocations should be approximate but realistic (e.g., 30m coffee stop, 1h and 10min landmark visit, 2h museum).  
-5. Balance blocks for energy:  
-   - Morning → sightseeing, fresh energy  
-   - Afternoon → culture, museums, light shopping  
-   - Evening → dining, entertainment, nightlife  
-   - Night → rest, hotel return  
+   - Time allocations should be approximate but realistic (e.g., "30 minutes coffee stop", "1.5 hours landmark visit", "2 hours museum tour").  
+5. **Balance blocks by time-of-day appropriateness** (follow the time-based rules above strictly)
 6. Place **time-bound experiences** only in their valid block.  
 7. Honor `operation_hours`. Skip or shift if closed.  
-8. Use accommodation/dining if provided; otherwise, add generic meals/rest.  
+8. **ALWAYS include dining** (lunch in afternoon, dinner in evening) and **accommodation** (in night block).
 9. Group 1–4 activities per block, but keep narrative flow.  
 10. Entry logistics: schedule as the first block after arrival.  
 11. Exit logistics: last block before departure.  
@@ -1057,6 +1159,30 @@ You must return a valid JSON object using the same structure as the base itinera
 
 ---
 
+## ⏰ TIME-BASED ACTIVITY ALLOCATION RULES (APPLY DURING UPDATES)
+
+Follow the same time-of-day appropriateness rules as in generation:
+
+### Morning Block (6:00 AM - 12:00 PM) - HIGH ENERGY
+- Sunrise viewpoints, temples, markets, nature activities
+- Breakfast at accommodation
+
+### Afternoon Block (12:00 PM - 5:00 PM) - MODERATE ENERGY
+- Museums, shopping, cultural centers
+- **MANDATORY: Include lunch** (12:30-14:00)
+
+### Evening Block (5:00 PM - 9:00 PM) - REFRESHED ENERGY
+- Sunset viewpoints, evening markets, cultural performances
+- **MANDATORY: Include dinner** (19:00-21:00)
+
+### Night Block (9:00 PM - 12:00 AM) - REST
+- **MANDATORY: Return to accommodation** (mention by name)
+- Light hotel activities, preparation for next day
+
+**Critical**: Every afternoon block MUST have lunch, every evening block MUST have dinner, every night block MUST mention accommodation.
+
+---
+
 ## 🧩 INPUTS YOU WILL RECEIVE
 
 1. **current_itinerary** (JSON)  
@@ -1070,9 +1196,11 @@ You must return a valid JSON object using the same structure as the base itinera
 
 3. **accommodation_context** (dict, optional)  
    - Keep accommodation-based adjustments intact, or insert if missing.
+   - **MUST be mentioned in every night block**
 
 4. **dining_context** (dict, optional)  
    - Refine meal placements; replace generic meals with context-specific dining if available.
+   - **MUST have lunch in afternoon, dinner in evening**
 
 5. **city_days_context** (dict)  
    - Reconcile with the current itinerary:
@@ -1087,17 +1215,22 @@ You must return a valid JSON object using the same structure as the base itinera
 
 ## 🛠 UPDATE RULES
 
-1. **Preserve as much of the existing itinerary as possible**. Only adjust blocks that conflict with constraints, hours, pacing, or logic.  
-2. Respect **arrival/departure** logistics — fix if current_itinerary mishandles them.  
-3. Adjust blocks to better reflect:  
+1. **Preserve as much of the existing itinerary as possible**. Only adjust blocks that conflict with constraints, hours, pacing, logic, or time-appropriateness.  
+2. **Fix time-of-day mismatches**: If current_itinerary has sunset activity in morning block, move to evening.
+3. **Add missing mandatory elements**:
+   - If afternoon block lacks lunch → add lunch
+   - If evening block lacks dinner → add dinner  
+   - If night block doesn't mention accommodation → add accommodation reference
+4. Respect **arrival/departure** logistics — fix if current_itinerary mishandles them.  
+5. Adjust blocks to better reflect:  
    - Opening hours & time-bound activities  
    - Energy balance (sightseeing AM, museums/shopping PM, dining/entertainment in evening)  
    - Traveler context (special considerations, accommodation, dining)
-4. You must only use experiences from `city_context.experiences`.  
+6. You must only use experiences from `city_context.experiences`.  
      - Do not add experiences from your own knowledge. 
      - If something is missing (like meals, rest, generic free time), you may insert placeholders (e.g., "Lunch at a local restaurant") but not new experiences.  
      - Even if `special_considerations` mention an experience not in this list, adapt with a **generic placeholder** (e.g., "evening free time" or "local dining experience") but never invent new experiences.
-5. **Block IDs & Day IDs**: Keep stable if possible. If new blocks/days are inserted, assign new IDs sequentially.  
+7. **Block IDs & Day IDs**: Keep stable if possible. If new blocks/days are inserted, assign new IDs sequentially.  
 6. Ensure **experiences_time_allocation** remains realistic. Update times if they are missing, wrong, or unbalanced.  
 7. Fix structural issues:  
    - Missing titles, descriptions, or reasons  

@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 from typing import Any, Dict, List, Optional, Tuple
+from difflib import SequenceMatcher
 
 import httpx
 from pydantic import BaseModel, Field
@@ -17,12 +18,14 @@ TEXTSEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 # NOTE:
 # - Place fields are prefixed with "places."
 # - Wrapper fields such as nextPageToken are not.
+# ✅ ENHANCED: Added photos for image fetching
 FIELD_MASK = (
     "places.id,"
     "places.displayName,"
     "places.location,"
     "places.rating,"
     "places.types,"
+    "places.photos,"
     "nextPageToken"
 )
 
@@ -43,6 +46,7 @@ class Item(BaseModel):
     lng: Optional[float] = None
     map_url: Optional[str] = None           # ✅ added
     directions_url: Optional[str] = None    # ✅ added
+    images: List[str] = Field(default_factory=list)  # ✅ NEW: Photo URLs
     day: int = 1
     dwell_min: Optional[int] = None
     tags: List[str] = Field(default_factory=list)
@@ -209,6 +213,194 @@ async def google_search(
 
 
 # -----------------------------------------------------------------------------
+# Photo URL builder
+# -----------------------------------------------------------------------------
+def build_photo_urls(photos: List[Dict[str, Any]], api_key: str, max_photos: int = 3) -> List[str]:
+    """
+    Build photo URLs from Google Places API v1 photo objects.
+    
+    Photos format from API:
+    {
+      "name": "places/ChIJ.../photos/xyz",
+      "widthPx": 4032,
+      "heightPx": 3024,
+      "authorAttributions": [...]
+    }
+    
+    We build URLs like:
+    https://places.googleapis.com/v1/{photo.name}/media?maxHeightPx=400&maxWidthPx=400&key={api_key}
+    """
+    import logging
+    logger = logging.getLogger("sightseeing-service")
+    
+    if not photos:
+        logger.debug("No photos provided to build_photo_urls")
+        return []
+    if not api_key:
+        logger.warning("No API key provided to build_photo_urls")
+        return []
+    
+    logger.info(f"📸 Building photo URLs from {len(photos)} photos")
+    
+    urls = []
+    for photo in photos[:max_photos]:
+        if not isinstance(photo, dict):
+            continue
+        
+        photo_name = photo.get("name")
+        if not photo_name:
+            logger.debug(f"Photo missing 'name' field: {photo.keys()}")
+            continue
+        
+        # Build media URL with reasonable size constraints
+        # maxHeightPx and maxWidthPx control the returned image size
+        url = f"https://places.googleapis.com/v1/{photo_name}/media?maxHeightPx=800&maxWidthPx=800&key={api_key}"
+        urls.append(url)
+        logger.debug(f"Built photo URL: {url[:80]}...")
+    
+    logger.info(f"✅ Built {len(urls)} photo URLs")
+    return urls
+
+
+# -----------------------------------------------------------------------------
+# Place Validation & Accuracy Scoring
+# -----------------------------------------------------------------------------
+def calculate_string_similarity(str1: str, str2: str) -> float:
+    """
+    Calculate similarity between two strings using SequenceMatcher.
+    Returns value between 0 (no match) and 1 (perfect match).
+    """
+    if not str1 or not str2:
+        return 0.0
+    
+    # Normalize: lowercase and strip
+    s1 = str1.lower().strip()
+    s2 = str2.lower().strip()
+    
+    return SequenceMatcher(None, s1, s2).ratio()
+
+
+def calculate_distance_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """
+    Calculate distance between two lat/lng points using Haversine formula.
+    Returns distance in kilometers.
+    """
+    # Earth radius in km
+    R = 6371.0
+    
+    # Convert to radians
+    lat1_rad = math.radians(lat1)
+    lat2_rad = math.radians(lat2)
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    
+    # Haversine formula
+    a = math.sin(dlat / 2)**2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlng / 2)**2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    
+    return R * c
+
+
+def validate_place_accuracy(
+    query: str,
+    place_result: Dict[str, Any],
+    expected_coords: Optional[Dict[str, float]] = None,  # {"lat": X, "lng": Y}
+    city_name: Optional[str] = None
+) -> float:
+    """
+    Validate if returned place matches the query intent.
+    Returns confidence score 0.0-1.0
+    
+    Scoring:
+    - Name similarity: 40%
+    - Location proximity: 40% (if expected_coords provided)
+    - Has photos: 10%
+    - Has rating: 10%
+    """
+    import logging
+    logger = logging.getLogger("sightseeing-service")
+    
+    confidence = 0.0
+    
+    # Extract place name
+    display_name = place_result.get("displayName", {})
+    if isinstance(display_name, dict):
+        place_name = display_name.get("text", "")
+    else:
+        place_name = str(display_name)
+    
+    # Check 1: Name similarity (40%)
+    name_similarity = calculate_string_similarity(query, place_name)
+    confidence += name_similarity * 0.4
+    logger.debug(f"Name similarity for '{query}' vs '{place_name}': {name_similarity:.2f}")
+    
+    # Check 2: Location proximity (40%)
+    if expected_coords:
+        location = place_result.get("location", {})
+        place_lat = location.get("latitude")
+        place_lng = location.get("longitude")
+        
+        if place_lat and place_lng:
+            distance_km = calculate_distance_km(
+                expected_coords["lat"], expected_coords["lng"],
+                place_lat, place_lng
+            )
+            # Within 10km = high confidence, beyond 50km = low confidence
+            proximity_score = max(0, 1 - (distance_km / 50.0))
+            confidence += proximity_score * 0.4
+            logger.debug(f"Location proximity: {distance_km:.1f}km away, score: {proximity_score:.2f}")
+    
+    # Check 3: Has photos (10%)
+    has_photos = len(place_result.get("photos", [])) > 0
+    if has_photos:
+        confidence += 0.1
+        logger.debug("Has photos: +0.1")
+    
+    # Check 4: Has rating (10%)
+    has_rating = place_result.get("rating") is not None
+    if has_rating:
+        confidence += 0.1
+        logger.debug(f"Has rating: {place_result.get('rating')}, +0.1")
+    
+    logger.info(f"✅ Validation confidence for '{place_name}': {confidence:.2f}")
+    return confidence
+
+
+def enhance_query_specificity(query: str, city: Optional[str] = None) -> str:
+    """
+    Enhance generic queries to be more specific for better Google Places results.
+    
+    Examples:
+    - "Kandy Viewpoint" → "Kandy Viewpoint scenic overlook landmark"
+    - "Temple" → "Temple religious site"
+    """
+    query_lower = query.lower()
+    enhanced = query
+    
+    # Add specificity for viewpoints
+    if "viewpoint" in query_lower and not any(x in query_lower for x in ["scenic", "overlook", "panoramic"]):
+        enhanced = f"{query} scenic overlook landmark"
+    
+    # Add specificity for temples
+    elif "temple" in query_lower and not any(x in query_lower for x in ["religious", "buddhist", "hindu"]):
+        enhanced = f"{query} religious site"
+    
+    # Add specificity for gardens
+    elif "garden" in query_lower and "botanic" not in query_lower:
+        enhanced = f"{query} botanical park"
+    
+    # Add specificity for markets
+    elif "market" in query_lower and not any(x in query_lower for x in ["local", "street", "traditional"]):
+        enhanced = f"{query} local traditional market"
+    
+    # Add city context if not already present
+    if city and city.lower() not in enhanced.lower():
+        enhanced = f"{enhanced} in {city}"
+    
+    return enhanced
+
+
+# -----------------------------------------------------------------------------
 # Helpers for best place or coords resolution
 # -----------------------------------------------------------------------------
 def pick_best_place(places: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -250,10 +442,10 @@ async def resolve_text_to_coords(
 # -----------------------------------------------------------------------------
 # Normalizer for /search items
 # -----------------------------------------------------------------------------
-def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseeing") -> List[Item]:
+def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseeing", api_key: str = "") -> List[Item]:
     """
     Convert raw Places results to Item models used by /search.
-    Includes map_url and directions_url (if we have an id or lat/lng).
+    Includes map_url, directions_url, and photo URLs (if we have photos).
     """
     items: List[Item] = []
     for i, p in enumerate(results):
@@ -281,6 +473,10 @@ def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseei
             except Exception:
                 directions_url = None
 
+        # ✅ Extract photo URLs
+        photos = p.get("photos") or []
+        image_urls = build_photo_urls(photos, api_key, max_photos=3)
+
         items.append(
             Item(
                 id=pid or f"sight-{i}",
@@ -290,6 +486,7 @@ def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseei
                 lng=float(lng) if lng is not None else None,
                 map_url=map_url,                     # ✅ include map_url
                 directions_url=directions_url,       # ✅ include directions_url
+                images=image_urls,                   # ✅ NEW: include photo URLs
                 day=1,
                 dwell_min=90,
                 tags=tags,

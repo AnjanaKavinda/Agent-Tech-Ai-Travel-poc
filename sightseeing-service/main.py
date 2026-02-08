@@ -17,6 +17,9 @@ from utils import (
     strip_ids_and_coordinates,
     diff_experiences_data,
     PlacesAPIError,  # surfaced from utils for clear mapping
+    validate_place_accuracy,  # ✅ NEW: Place validation
+    enhance_query_specificity,  # ✅ NEW: Query enhancement
+    calculate_distance_km,  # ✅ NEW: Distance calculation
 )
 from dotenv import load_dotenv
 
@@ -163,7 +166,7 @@ class DetailedExperiencesAgentResponse(BaseModel):
 class SearchRequest(BaseModel):
     city: str
     prefs: Dict[str, Any] = Field(default_factory=dict)
-    limit: int = Field(default=12, ge=1, le=25)
+    limit: int = Field(default=20, ge=1, le=30, description="Maximum number of attractions to return (default: 20 for multiple options)")
     in_date: Optional[date] = Field(default=None, description="Check-in date for duration calculation")
     out_date: Optional[date] = Field(default=None, description="Check-out date for duration calculation")
 
@@ -194,20 +197,23 @@ class BulkSearchResponse(BaseModel):
 async def health():
     return {"status": "ok"}
 
-def _calculate_attraction_limit(in_date: Optional[date], out_date: Optional[date], default_limit: int = 12) -> int:
+def _calculate_attraction_limit(in_date: Optional[date], out_date: Optional[date], default_limit: int = 20) -> int:
     """
     Calculate the appropriate number of attractions based on stay duration.
     
-    Logic:
-    - Day trip (1 day): 3-5 attractions (quality over quantity, time for exploration)
-    - Short stay (2-3 days): 8-10 attractions (good variety without rushing)
-    - Medium stay (4-7 days): 12-15 attractions (full exploration, some repeats)
-    - Long stay (8+ days): 18-25 attractions (maximum variety, deeper exploration)
+    ✅ PHASE 2 UPDATE: Increased limits to provide multiple options per time slot
     
-    Assumptions:
-    - Tourists typically visit 3-5 attractions per day
-    - Need buffer for travel time, meals, rest
-    - Some attractions take half-day or full-day
+    Logic (Updated for Multiple Options):
+    - Day trip (1 day): 8 attractions (2-3 options per time slot)
+    - Short stay (2-3 days): 12-15 attractions (multiple choices for each activity)
+    - Medium stay (4-7 days): 18-25 attractions (primary + alternatives)
+    - Long stay (8+ days): 25-30 attractions (comprehensive options with alternatives)
+    
+    Rationale:
+    - Provides 2-3 options per time slot instead of 1
+    - Allows transport service to select primary + alternatives
+    - Users get choices without overwhelming them (system filters to best options)
+    - Planning service can optimize based on route, time, preferences
     """
     if not in_date or not out_date:
         logger.info(f"No dates provided, using default limit: {default_limit}")
@@ -222,27 +228,27 @@ def _calculate_attraction_limit(in_date: Optional[date], out_date: Optional[date
     # Ensure minimum 1 day
     duration_days = max(1, duration_days)
     
-    # Calculate based on duration
+    # Calculate based on duration (INCREASED for multiple options)
     if duration_days == 1:
-        # Day trip: 3-5 key attractions
-        limit = 5
-    elif duration_days == 2:
-        # Weekend: 8 attractions (4 per day)
+        # Day trip: 8 attractions (was 5)
         limit = 8
+    elif duration_days == 2:
+        # Weekend: 12 attractions (was 8)
+        limit = 12
     elif duration_days == 3:
-        # Long weekend: 10 attractions
-        limit = 10
+        # Long weekend: 15 attractions (was 10)
+        limit = 15
     elif duration_days <= 5:
-        # Work week: 12-15 attractions (3 per day)
-        limit = min(15, 10 + (duration_days - 3) * 2)
+        # Work week: 18-22 attractions (was 12-15)
+        limit = min(22, 15 + (duration_days - 3) * 3)
     elif duration_days <= 7:
-        # Full week: 15-18 attractions
-        limit = min(18, 15 + (duration_days - 5))
+        # Full week: 22-25 attractions (was 15-18)
+        limit = min(25, 22 + (duration_days - 5))
     else:
-        # Extended stay: 18-25 attractions (2-3 per day with deeper exploration)
-        limit = min(25, 18 + (duration_days - 7) // 2)
+        # Extended stay: 25-30 attractions (was 18-25)
+        limit = min(30, 25 + (duration_days - 7) // 2)
     
-    logger.info(f"Duration: {duration_days} days → Recommending {limit} attractions")
+    logger.info(f"📊 Duration: {duration_days} days → Recommending {limit} attractions (multiple options enabled)")
     return limit
 
 # -------- Prompt loader (defensive)
@@ -517,6 +523,43 @@ async def search(req: SearchRequest) -> SearchResponse:
             pagination_delay_s=PAGINATION_DELAY_S,
         )
         logger.info(f"Google Places API returned {len(raw or [])} raw results for city={city}")
+        
+        # ✅ NEW: Validate and filter results for accuracy
+        if raw:
+            # Get city coordinates for proximity validation
+            city_coords = await resolve_text_to_coords(city, GOOGLE_MAPS_API_KEY)
+            expected_coords = None
+            if city_coords:
+                expected_coords = {"lat": city_coords[0], "lng": city_coords[1]}
+            
+            # Add confidence scores to each place
+            validated_raw = []
+            for place in raw:
+                confidence = validate_place_accuracy(
+                    query=city,  # Using city as baseline query
+                    place_result=place,
+                    expected_coords=expected_coords,
+                    city_name=city
+                )
+                place["_confidence"] = confidence
+                
+                # Only keep places with confidence >= 0.5 (50%)
+                if confidence >= 0.5:
+                    validated_raw.append(place)
+                else:
+                    display_name = place.get("displayName", {})
+                    name = display_name.get("text", "Unknown") if isinstance(display_name, dict) else str(display_name)
+                    logger.warning(f"Filtered out low-confidence result: '{name}' (confidence: {confidence:.2f})")
+            
+            # Sort by confidence * rating for best results first
+            validated_raw.sort(
+                key=lambda p: p.get("_confidence", 0) * (p.get("rating", 0) or 0),
+                reverse=True
+            )
+            
+            logger.info(f"Validated {len(validated_raw)}/{len(raw)} results passed confidence threshold")
+            raw = validated_raw
+        
     except PlacesAPIError as e:
         logger.error(f"Google Places API error for city={city}: status={e.status_code}, detail={e.detail}")
         raise HTTPException(
@@ -531,7 +574,7 @@ async def search(req: SearchRequest) -> SearchResponse:
         logger.error(f"Unexpected error during Google Places search for city={city}: {e}")
         raise HTTPException(500, {"error": "search_unexpected_failure", "message": str(e)})
 
-    items = normalize_items(raw or [])
+    items = normalize_items(raw or [], api_key=GOOGLE_MAPS_API_KEY)  # ✅ Pass API key for photo URLs
     await cache_set(ck, [x.model_dump() for x in items])
     
     logger.info(f"Returning {len(items)} sightseeing items for city={city}, effective_limit={effective_limit}")
@@ -588,6 +631,43 @@ async def _search_single_city(
             pagination_delay_s=PAGINATION_DELAY_S,
         )
         logger.info(f"Google Places API returned {len(raw or [])} results for city={city}")
+        
+        # ✅ NEW: Validate and filter results for accuracy
+        if raw:
+            # Get city coordinates for proximity validation
+            city_coords = await resolve_text_to_coords(city, GOOGLE_MAPS_API_KEY)
+            expected_coords = None
+            if city_coords:
+                expected_coords = {"lat": city_coords[0], "lng": city_coords[1]}
+            
+            # Add confidence scores to each place
+            validated_raw = []
+            for place in raw:
+                confidence = validate_place_accuracy(
+                    query=city,
+                    place_result=place,
+                    expected_coords=expected_coords,
+                    city_name=city
+                )
+                place["_confidence"] = confidence
+                
+                # Only keep places with confidence >= 0.5 (50%)
+                if confidence >= 0.5:
+                    validated_raw.append(place)
+                else:
+                    display_name = place.get("displayName", {})
+                    name = display_name.get("text", "Unknown") if isinstance(display_name, dict) else str(display_name)
+                    logger.warning(f"Filtered out low-confidence result: '{name}' (confidence: {confidence:.2f})")
+            
+            # Sort by confidence * rating for best results first
+            validated_raw.sort(
+                key=lambda p: p.get("_confidence", 0) * (p.get("rating", 0) or 0),
+                reverse=True
+            )
+            
+            logger.info(f"Validated {len(validated_raw)}/{len(raw)} results passed confidence threshold")
+            raw = validated_raw
+        
     except PlacesAPIError as e:
         logger.error(f"Google Places API error for city={city}: {e.detail}")
         raise
@@ -595,7 +675,7 @@ async def _search_single_city(
         logger.error(f"Unexpected error for city={city}: {e}")
         raise
 
-    items = normalize_items(raw or [])
+    items = normalize_items(raw or [], api_key=GOOGLE_MAPS_API_KEY)  # ✅ Pass API key for photo URLs
     await cache_set(ck, [x.model_dump() for x in items])
     
     logger.info(f"Returning {len(items)} attractions for {city} (duration: {duration_days} days)")

@@ -73,7 +73,7 @@ async def get_checkpointer():
             checkpointer = MemorySaver()
     return checkpointer
 
-from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
+from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context, search_accommodations
 from agent_prompts_schemas import chat_agent_prompt, experience_agent_prompt, itinerary_agent_prompt
 from utility_funcs import add_to_memory_fun
 
@@ -296,6 +296,7 @@ chat_agent = create_react_agent(
     tools=[
         internet_access,
         suggest_experience,
+        search_accommodations,
         get_user_profile_data,
         get_user_plan_itinerary_status,
         get_day_wise_itinerary_id_name_map,
@@ -376,18 +377,41 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
         detected_month = None
         detected_year = CURRENT_YEAR
         
+        # First, check if user mentioned a specific month name
         for i, month_name in enumerate(month_names, 1):
             if month_name in message_lower:
                 detected_month = i
                 break
         
-        # Also check for date-related queries
-        date_keywords = ['when', 'date', 'recommend going', 'best time', 'travel', 'trip']
-        asking_about_dates = any(keyword in message_lower for keyword in date_keywords)
+        # NEW: Check if user mentions specific festivals (map festivals to months)
+        festival_month_mapping = {
+            'esala perahera': 7,  # July
+            'esala poya': 7,      # July
+            'perahera': 7,        # Assume Kandy Esala Perahera (most famous)
+            'vesak': 5,           # May
+            'poson': 6,           # June
+            'kandy festival': 7,  # July
+        }
         
-        # Fetch festival data if user mentions a month OR asks about dates
+        if not detected_month:
+            for festival_keyword, month_num in festival_month_mapping.items():
+                if festival_keyword in message_lower:
+                    detected_month = month_num
+                    logger.info(f"🎉 Detected festival keyword '{festival_keyword}' → fetching {month_names[month_num-1].title()} festival data")
+                    break
+        
+        # Also check if user is asking about trip context that mentions a month
+        if not detected_month and trip_context_summary:
+            trip_lower = trip_context_summary.lower()
+            for i, month_name in enumerate(month_names, 1):
+                if month_name in trip_lower:
+                    detected_month = i
+                    logger.info(f"� Detected month from trip context: {month_names[i-1].title()}")
+                    break
+        
+        # Fetch festival data if user mentions a month OR festival name
         if detected_month:
-            logger.info(f"🗓️ User mentioned {month_names[detected_month-1]} - fetching verified festival dates...")
+            logger.info(f"🗓️ Fetching verified festival dates for {month_names[detected_month-1].title()} {detected_year}...")
             try:
                 festivals = festival_service.get_festivals_in_month('LK', detected_year, detected_month)
                 if festivals:
@@ -395,11 +419,11 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
                     enhanced_message = f"{message}\n\n{festival_context}\n\n⚠️ CRITICAL: Use ONLY the verified festival dates listed above when recommending dates in {month_names[detected_month-1].title()}. Do NOT guess or state different dates for these festivals."
                     logger.info(f"✅ Added {len(festivals)} verified festival dates for {month_names[detected_month-1].title()} to context")
                 else:
-                    logger.info(f"No festivals found for {month_names[detected_month-1].title()} {detected_year}")
+                    logger.info(f"⚠️ No festivals found for {month_names[detected_month-1].title()} {detected_year}")
             except Exception as e:
-                logger.warning(f"Failed to fetch festival data: {e}")
-            else:
-                logger.info("Could not detect specific month in query")
+                logger.warning(f"❌ Failed to fetch festival data: {e}")
+        else:
+            logger.info("ℹ️ No specific month or festival detected in message")
     
     # OPTIMIZATION: Wrap in try-except for robust error handling
     try:
