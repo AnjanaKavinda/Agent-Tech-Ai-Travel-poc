@@ -73,7 +73,7 @@ async def get_checkpointer():
             checkpointer = MemorySaver()
     return checkpointer
 
-from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, manage_day_wise_itinerary, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
+from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context
 from agent_prompts_schemas import chat_agent_prompt, experience_agent_prompt, itinerary_agent_prompt
 from utility_funcs import add_to_memory_fun
 
@@ -261,11 +261,11 @@ def summarize_model_call(state: GraphState):
 
 
 
-# Itinerary Agent — handles day-wise itinerary + tools
+# Itinerary Agent — handles day-wise itinerary modifications + tools
+# Note: Initial plan creation now handled by experience_agent using plan_experience
 itinerary_agent = create_react_agent(
     model=model_itin,
     tools=[
-        manage_day_wise_itinerary,
         get_day_wise_itinerary_id_name_map,
         get_itinerary_specific_context,
         get_user_profile_data,
@@ -430,19 +430,66 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
                 content = getattr(msg, 'content', '')
                 logger.info(f"🔍 [{i}] type={msg_type}, content_length={len(content)}, preview={content[:80]}...")
             
-            # Strategy: Find the LAST AIMessage that doesn't contain internal keywords
-            internal_keywords = ['supervisor', 'experience_agent', 'itinerary_agent', 'tool failed']
+            # Strategy: Find the LAST AIMessage that doesn't contain ONLY internal keywords
+            internal_only_patterns = [
+                'supervisor requested a task',
+                'task successfully assigned',
+                'successfully responded to supervisor'
+            ]
+            
+            # Patterns that indicate agent response labels (need to extract content after them)
+            agent_response_patterns = [
+                'experience_agent response:',
+                'experience_agent response :',
+                'itinerary_agent response:',
+                'itinerary_agent response :'
+            ]
+            
+            # Patterns to remove from user-facing content
+            supervisor_instruction_patterns = [
+                'supervisor, please present',
+                'please present these changes to the user',
+                'in accordance with your system instructions',
+                '(tone, style, and persona)'
+            ]
             
             for msg in reversed(messages):
                 if type(msg).__name__ == 'AIMessage':
                     content = getattr(msg, 'content', '')
                     if content and len(content.strip()) > 0:
-                        # Check if this is internal communication
-                        is_internal = any(keyword in content.lower() for keyword in internal_keywords)
+                        # Check if this is ONLY internal communication (no user content)
+                        is_internal_only = any(pattern in content.lower() for pattern in internal_only_patterns)
                         
-                        if not is_internal:
-                            raw_llm_response = content
-                            logger.info(f"✅ Found user-facing AI message: {content[:200]}...")
+                        if is_internal_only:
+                            continue
+                        
+                        # ✅ FIX: If content starts with agent response label, extract the actual content
+                        extracted_content = content
+                        for pattern in agent_response_patterns:
+                            if pattern in content.lower():
+                                # Extract everything after the pattern
+                                parts = content.split(':', 1)
+                                if len(parts) > 1:
+                                    extracted_content = parts[1].strip()
+                                    logger.info(f"✅ Extracted content after agent label: {extracted_content[:200]}...")
+                                break
+                        
+                        # ✅ NEW: Remove supervisor instructions from the content
+                        for sup_pattern in supervisor_instruction_patterns:
+                            if sup_pattern in extracted_content.lower():
+                                # Split and take everything before the supervisor instruction
+                                parts = extracted_content.lower().split(sup_pattern)
+                                if len(parts) > 0:
+                                    # Find the actual position in original text (case-sensitive)
+                                    idx = extracted_content.lower().find(sup_pattern)
+                                    if idx > 0:
+                                        extracted_content = extracted_content[:idx].strip()
+                                        logger.info(f"✂️ Removed supervisor instruction, new content: {extracted_content[:200]}...")
+                                break
+                        
+                        if extracted_content and len(extracted_content.strip()) > 0:
+                            raw_llm_response = extracted_content
+                            logger.info(f"✅ Found user-facing AI message: {extracted_content[:200]}...")
                             break
             
             # If we only found internal messages, use a friendly fallback

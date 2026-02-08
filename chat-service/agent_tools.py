@@ -1,13 +1,16 @@
 from langchain_core.runnables import RunnableConfig
 from typing import List, Optional
 from agent_prompts_schemas import ManageDayWiseItinerarySchema, PlanExperienceSchema, PastConversationContextSchema, SearchQueriesSchema, SearchQueriesSchema, ItineraryContextSchema, ExperienceContextSchema
-from utility_funcs import call_manage_day_wise_itinerary, call_plan_experience, call_suggest_experience, search_memory_fun, simplify_experiences, simplify_itinerary
+from utility_funcs import call_plan_experience, call_suggest_experience, search_memory_fun, simplify_experiences, simplify_itinerary
 from langgraph.types import Send
 from typing import Annotated
 from langchain_core.tools import tool, InjectedToolCallId
 from langgraph.prebuilt import InjectedState
 from langgraph.graph import MessagesState
 from langgraph.types import Command
+import logging
+
+logger = logging.getLogger(__name__)
 
 def create_handoff_tool_sub_agent(*, supervisor_name: str, sub_agent_name: str, description: str | None = None):
     """
@@ -254,7 +257,12 @@ def get_day_wise_itinerary_id_name_map(config: RunnableConfig):
     #print("[ called ] get_day_wise_itinerary_id_name_map")
 
     config = config["configurable"]
-    itinerary = config['itinerary']
+    itinerary = config.get('itinerary')
+    
+    # ✅ FIX: Handle case where itinerary is None or not yet created
+    if not itinerary:
+        logger.warning("⚠️  No itinerary found in config - returning empty dict")
+        return {}
 
     itinerary = simplify_itinerary(itinerary)
     #print("[ end ] get_day_wise_itinerary_id_name_map")
@@ -579,7 +587,10 @@ async def plan_experience(
     remove_regions_ids = remove_regions_ids or []
     add_cities = add_cities or []
     remove_cities_ids = remove_cities_ids or []
-    #print("[ call ] plan_experience")
+    import logging
+    logger = logging.getLogger("chat-service.agent_tools")
+    
+    logger.info(f"📞 plan_experience tool called with trip_context={trip_context is not None}")
 
     resposne = {" An error occured"}
     try:
@@ -598,7 +609,13 @@ async def plan_experience(
             include_accommodations=include_accommodations,
             trip_context=trip_context
         )
-        #print("[ end ] plan_experience")
+        logger.info(f"✅ call_plan_experience returned: {type(resposne)}, has_summary={('summarized_experience_response' in resposne if isinstance(resposne, dict) else False)}")
+        
+        # Check if error occurred
+        if isinstance(resposne, dict) and 'error' in resposne:
+            error_msg = resposne.get('summarized_experience_response', 'Unable to create plan')
+            logger.error(f"❌ Plan creation failed: {error_msg}")
+            return error_msg
         
         # Build comprehensive response
         response_parts = [resposne.get('summarized_experience_response', '')]
@@ -615,72 +632,22 @@ async def plan_experience(
                 f"• Within budget: {'Yes ✓' if acc_summary.get('within_budget') else 'No (consider budget hotels)'}"
             )
         
-        return ''.join(response_parts)
+        final_response = ''.join(response_parts)
+        logger.info(f"📤 Returning to agent: {final_response[:200]}...")
+        return final_response
     except Exception as e:
+        logger.error(f"❌ Exception in plan_experience tool: {e}", exc_info=True)
         return f"An error occurred: {str(e)}"
 
 
+# ==============================================================================
+# DEPRECATED: manage_day_wise_itinerary tool - Endpoint removed in v1.3.0
+# Use plan_experience tool instead for creating/updating itineraries
+# ==============================================================================
+# @tool("manage_day_wise_itinerary")
+# async def manage_day_wise_itinerary(...):
+#     """DEPRECATED - Use plan_experience instead"""
+#     pass
+# ==============================================================================
 
-@tool("manage_day_wise_itinerary")
-async def manage_day_wise_itinerary(
-    config: RunnableConfig,
-    considerations: list[str] = [],
-    user_starting_locations: list[str] = [],
-    itinerary_country_updates: list[str] = [],
-    itinerary_region_updates: list[str] = [],
-    itinerary_city_updates: list[str] = [],
-    itinerary_experience_updates: list[str] = [],
-):
-    """
-    Create or update a day-wise itinerary for the user.
-    Note that all arguments are optional and list of strings
 
-    Args:
-        considerations (List[str], optional):
-            General rules, preferences, or constraints to be honored
-            while creating or updating the itinerary 
-            (e.g., " use public transport for inner city travel", "avoid night travel", "budget-friendly").
-        
-        user_starting_locations (List[str], optional):
-            Possible starting locations for the user, such as the home city,
-            airport hub.
-        
-        itinerary_country_updates (List[str], optional):
-            Country-level modifications for the existing itinerary.
-            Examples include reordering countries, adjusting time and days spent
-            in a country, or specifying sequence (which country comes after which).
-            Does NOT include adding or removing countries.
-        
-        itinerary_region_updates (List[str], optional):
-            Region-level modifications within countries of the existing itinerary.
-            Examples include reordering regions, adjusting duration, or sequence
-            of visits. Does NOT include adding or removing regions.
-        
-        itinerary_city_updates (List[str], optional):
-            City-level modifications within the itinerary.
-            Examples include reordering cities, changing time allocation,
-            or specifying visit sequences. Does NOT include adding or removing cities.
-        
-        itinerary_experience_updates (List[str], optional):
-            Experience-level modifications within cities or regions.
-            Examples include reordering experiences, adjusting duration,
-            or sequencing experiences. Does NOT include adding or removing experiences.
-
-    Returns:
-        str: Summary of updates applied to the itinerary.
-    """
-    config = config["configurable"]
-    user_id = config['user_id']
-
-    considerations = considerations or []
-    user_starting_location = user_starting_locations or []
-    itinerary_country_updates = itinerary_country_updates or []
-    itinerary_region_updates = itinerary_region_updates or []
-    itinerary_city_updates = itinerary_city_updates or []
-    itinerary_experience_updates = itinerary_experience_updates or []
-    #print("[ call ] manage_day_wise_itinerary")
-
-    response = await call_manage_day_wise_itinerary(user_id, considerations, user_starting_location, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates)
-    #print("[ end ] manage_day_wise_itinerary")
-
-    return response['summarized_day_wise']

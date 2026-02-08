@@ -287,8 +287,13 @@ def simplify_itinerary(itinerary_dict):
         itinerary_dict (dict): The original itinerary dictionary.
 
     Returns:
-        dict: A simplified version of the itinerary.
+        dict: A simplified version of the itinerary, or empty dict if input is None.
     """
+    # ✅ FIX: Handle None or invalid input
+    if not itinerary_dict or not isinstance(itinerary_dict, dict):
+        logger.warning(f"⚠️  simplify_itinerary received invalid input: {type(itinerary_dict)}")
+        return {}
+    
     simplified_itinerary = {}
 
     # Iterate through each day in the provided itinerary
@@ -357,139 +362,144 @@ async def call_suggest_experience(user_id, queries):
         
 async def call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids, include_accommodations=False, trip_context=None):
     """
-    Call the `/plan_experiences` API endpoint to update or refine a 
-    user's personalized travel plan.
-
-    This function sends a JSON payload containing the user's ID, 
-    preferences, considerations, and modifications to their plan 
-    (such as adding or removing experiences, countries, regions, or cities). 
-    The microservice then returns the updated plan as a JSON response.
-
-    Args:
-        user_id (str):
-            Unique identifier of the user whose travel plan is being updated.
-        user_preferences (list[str]):
-            Structured preferences for the user (e.g., budget, interests).
-        considerations (list[str]):
-            Additional planning considerations (e.g., accessibility, 
-            travel companions).
-        add_experiences (list[str]):
-            List of experiences to add to the user's plan.
-        remove_experiences_ids (list[str]):
-            IDs of experiences to remove from the user's plan.
-        add_countries (list[str]):
-            Country codes or names to add to the user's travel plan.
-        remove_countries_ids (list[str]):
-            IDs of countries to remove from the user's plan.
-        add_regions (list[str]):
-            Region identifiers to add.
-        remove_regions_ids (list[str]):
-            Region identifiers to remove.
-        add_cities (list[str]):
-            City identifiers to add.
-        remove_cities_ids (list[str]):
-            City identifiers to remove.
-        include_accommodations (bool):
-            Whether to include accommodation suggestions in the response.
-        trip_context (dict):
-            Full trip context with budget, preferences, dates, etc. for accommodation suggestions.
-
-    Returns:
-        dict:
-            Parsed JSON response from the `/plan_experiences` microservice, 
-             containing the updated travel plan (and accommodations if requested).
-    """
-    payload = {
-        "user_id": user_id,
-        "user_preferences": user_preferences,
-        "considerations": considerations,
-        "add_experiences": add_experiences,
-        "remove_experiences_ids": remove_experiences_ids,
-        "add_countries": add_countries,
-        "remove_countries_ids": remove_countries_ids,
-        "add_regions": add_regions,
-        "remove_regions_ids": remove_regions_ids,
-        "add_cities": add_cities,
-        "remove_cities_ids": remove_cities_ids,
-        "include_accommodations": include_accommodations,
-        "trip_context": trip_context
-    }
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(f"{PLANNER_SERVICE_URL}/plan_experience", json=payload) as response:
-            response.raise_for_status()
-            return await response.json()
-
-
-async def call_manage_day_wise_itinerary(user_id, considerations, user_starting_location, itinerary_country_updates, itinerary_region_updates, itinerary_city_updates, itinerary_experience_updates):
-    """
-    Call the `/manage_day_wise_itinerary` API endpoint to update and 
-    manage a user's travel itinerary on a day-by-day basis.
-
-    This function sends a JSON payload containing the user's ID, 
-    starting location, considerations, and granular updates to the 
-    itinerary (countries, regions, cities, and experiences). The 
-    microservice processes the request and returns an updated 
-    day-wise itinerary.
-
-    Args:
-        user_id (str ):
-            Unique identifier of the user whose itinerary is being managed.
-        considerations (list[str])):
-            Additional planning factors (e.g., time constraints, budget, 
-            accessibility).
-        user_starting_location (list[str])):
-            The location (city/coordinates) where the itinerary begins.
-        itinerary_country_updates (list[str]):
-            Country-level updates (e.g., countries for certain days).
-        itinerary_region_updates (list[str]):
-            Region-level updates to the day-wise itinerary.
-        itinerary_city_updates (list[str]):
-            City-level updates to the day-wise itinerary.
-        itinerary_experience_updates (list[str]):
-            Experience-level updates (e.g., activities, tours) for specific days.
-
-    Returns:
-        dict:
-            Parsed JSON response from the `/manage_day_wise_itinerary` 
-            microservice, typically containing the updated day-wise plan.
-    """
-    payload = {
-        "user_id": user_id,
-        "user_starting_location": user_starting_location,
-        "considerations": considerations,
-        "itinerary_country_updates": itinerary_country_updates,
-        "itinerary_region_updates": itinerary_region_updates,
-        "itinerary_city_updates": itinerary_city_updates,
-        "itinerary_experience_updates": itinerary_experience_updates,
-    }
-    async with aiohttp.ClientSession() as session:
-        async with session.post(f"{PLANNER_SERVICE_URL}/manage_day_wise_itinerary", json=payload) as response:
-            response.raise_for_status()
-            return await response.json()
-
-
-async def call_get_updated_state(user_id, user_config):
-    payload = {"user_id": user_id}
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(f"{PLANNER_SERVICE_URL}/get_updated_state", json=payload) as resp:
-            resp.raise_for_status()
-            response = await resp.json()
-    logger.debug("✅ Got response from planner service")
-    #print(response)
-    #print("got the response")
-    user_config['experiences'] = response.get('raw_experience_response')
-    user_config['itinerary'] = response.get('raw_itinerary_response')
-    travel_data_objects = {}
-    travel_data_objects['experiences_object'] = response.get('raw_experience_response', [])
-    travel_data_objects['day_wise_itinerary_object'] = response.get('raw_itinerary_response',  {})
-    travel_data_objects['ideal_route_object'] = response.get('ideal_route_object',  {})
+    Call the `/plan_experience` API endpoint to create/update a user's travel itinerary.
     
-    return user_config, travel_data_objects
+    ✅ FIX: Transforms agent parameters into the PlannerRequest schema that the endpoint expects.
+
+    Args:
+        user_id (str): User ID
+        user_preferences (list[str]): User preferences (interests, etc.)
+        considerations (list[str]): Additional considerations
+        add_experiences (list[str]): Experiences to add (not directly used - handled by prefs)
+        add_countries (list[str]): Countries to add (used as destination)
+        add_cities (list[str]): Cities to add (used as destination)
+        include_accommodations (bool): Whether to include accommodation suggestions
+        trip_context (TripContext): Trip context object with destination, dates, budget, etc.
+
+    Returns:
+        dict: Response from planner service with itinerary
+    """
+    # ✅ FIX: Extract required fields from trip_context
+    if not trip_context:
+        logger.error("❌ call_plan_experience: trip_context is None")
+        return {
+            "error": "missing_trip_context",
+            "summarized_experience_response": "Unable to create plan - missing trip information"
+        }
+    
+    # Build destination from trip_context or add_cities/add_countries
+    destination = None
+    if hasattr(trip_context, 'destination') and trip_context.destination:
+        destination = trip_context.destination
+    elif add_cities:
+        destination = add_cities if len(add_cities) > 1 else add_cities[0]
+    elif add_countries:
+        destination = add_countries if len(add_countries) > 1 else add_countries[0]
+    
+    if not destination:
+        logger.error("❌ call_plan_experience: No destination found")
+        return {
+            "error": "missing_destination",
+            "summarized_experience_response": "Unable to create plan - no destination specified"
+        }
+    
+    # Extract dates
+    if not (hasattr(trip_context, 'start_date') and trip_context.start_date):
+        logger.error("❌ call_plan_experience: No start_date found")
+        return {
+            "error": "missing_dates",
+            "summarized_experience_response": "Unable to create plan - no travel dates specified"
+        }
+    
+    depart_date = trip_context.start_date
+    return_date = trip_context.end_date if (hasattr(trip_context, 'end_date') and trip_context.end_date) else trip_context.start_date
+    
+    # Extract travelers count
+    pax = 1  # default
+    if hasattr(trip_context, 'travelers') and trip_context.travelers:
+        pax = trip_context.travelers.adults + trip_context.travelers.children + trip_context.travelers.infants
+    elif hasattr(trip_context, 'num_travelers') and trip_context.num_travelers:
+        pax = trip_context.num_travelers
+    
+    # Extract budget
+    budget = None
+    if hasattr(trip_context, 'budget') and trip_context.budget and hasattr(trip_context.budget, 'total'):
+        budget = float(trip_context.budget.total)
+    
+    # Build prefs from interests and preferences
+    prefs = {}
+    if hasattr(trip_context, 'interests') and trip_context.interests:
+        prefs['interests'] = trip_context.interests
+    if user_preferences:
+        prefs['user_preferences'] = user_preferences
+    if considerations:
+        prefs['considerations'] = considerations
+    
+    # Build the correct PlannerRequest payload
+    # ✅ FIX: Convert date objects to ISO format strings for JSON serialization
+    payload = {
+        "user_id": user_id,
+        "destination": destination,
+        "depart_date": depart_date.isoformat() if hasattr(depart_date, 'isoformat') else str(depart_date),
+        "return_date": return_date.isoformat() if hasattr(return_date, 'isoformat') else str(return_date),
+        "pax": pax,
+        "budget": budget,
+        "prefs": prefs,
+        "include_accommodations": include_accommodations,
+        "trip_context": trip_context.model_dump(mode='json') if hasattr(trip_context, 'model_dump') else None
+    }
+    
+    logger.info(f"🚀 Calling /plan_experience with destination={destination}, dates={depart_date} to {return_date}, pax={pax}, budget={budget}")
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{PLANNER_SERVICE_URL}/plan_experience", json=payload) as response:
+                response.raise_for_status()
+                result = await response.json()
+                
+                # Transform response to match expected format
+                # The endpoint returns: {"itinerary": [...], "errors": {}, "accommodations": {...}}
+                # We need to return: {"summarized_experience_response": "...", ...}
+                
+                itinerary_count = len(result.get('itinerary', []))
+                
+                # Calculate duration from dates
+                duration_days = 3  # default
+                if hasattr(trip_context, 'duration_days') and trip_context.duration_days:
+                    duration_days = trip_context.duration_days
+                elif trip_context.start_date and trip_context.end_date:
+                    delta = trip_context.end_date - trip_context.start_date
+                    duration_days = delta.days + 1  # inclusive
+                
+                summary = f"✅ Created a {duration_days}-day itinerary for {destination} with {itinerary_count} activities!"
+                
+                logger.info(f"📝 Plan summary: {summary}")
+                
+                return {
+                    "summarized_experience_response": summary,
+                    "itinerary": result.get('itinerary', []),
+                    "accommodation_summary": result.get('accommodation_summary'),
+                    "accommodations": result.get('accommodations'),
+                    "errors": result.get('errors', {})
+                }
+    except aiohttp.ClientResponseError as e:
+        logger.error(f"❌ Planner service error: {e.status} - {e.message}")
+        return {
+            "error": f"planner_service_error_{e.status}",
+            "summarized_experience_response": f"Unable to create plan - service returned error {e.status}"
+        }
+    except Exception as e:
+        logger.error(f"❌ Unexpected error calling plan_experience: {e}")
+        return {
+            "error": "unexpected_error",
+            "summarized_experience_response": f"Unable to create plan - unexpected error: {str(e)}"
+        }
 
 
 
+# ==============================================================================
+# Memory service integration
+# ==============================================================================
 MEMO_BASE_URL = os.getenv("MEMO_BASE_URL", "http://localhost:8009")
 MEMO_SERVICE_TOKEN = os.getenv("MEMO_SERVICE_TOKEN", "internal")
 

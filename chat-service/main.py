@@ -126,17 +126,20 @@ try:
     
     async def _invoke_agent(user_id: str, message: str, state: Dict[str, Any], planner_call):
         """Wrapper to match the multi_agents.invoke_agent signature."""
+        # Get trip_context first so we can pass it to config
+        trip_context = state.get("trip_context")
+        
         config_for_this_user = {
             "user_id": user_id,
             "thread_id": state.get("current_thread_id"),
             "experiences": None,  # Travel plan data (to be fetched from planner service)
             "itinerary": None,    # Itinerary data (to be fetched from planner service)
+            "trip_context": trip_context,  # ✅ FIX: Add trip_context so tools can access destination, dates, budget, etc.
             **state.get("user_config", {})
         }
         
         # ✅ CONTEXT FIX: Inject trip context into message so agent maintains awareness
         # Build context summary from trip_context
-        trip_context = state.get("trip_context")
         context_prefix = ""
         trip_context_summary = None  # For follow-up query generation
         
@@ -381,10 +384,14 @@ def _format_memory_context(memory_rows: List[Dict[str, Any]], max_chars: int = 2
     return block
 
 
-async def _extract_trip_entities(message: str) -> Dict[str, Any]:
+async def _extract_trip_entities(message: str, conversation_history: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
     """
     Extract comprehensive trip planning entities from user message using LLM.
     Returns structured data compatible with ComprehensiveTripContext.
+    
+    Args:
+        message: Current user message
+        conversation_history: Recent conversation history for context (last 3-5 messages)
     
     OPTIMIZED: 
     - Caches results to reduce API calls for similar messages (~30% reduction)
@@ -419,7 +426,171 @@ async def _extract_trip_entities(message: str) -> Dict[str, Any]:
     current_month = datetime.now().month
     current_date_str = datetime.now().strftime("%B %d, %Y")
     
-    extraction_prompt = f"""Extract trip planning information from this message. Return ONLY valid JSON.
+    # Build conversation context if history provided
+    conversation_context = ""
+    if conversation_history and len(conversation_history) > 0:
+        # Include last 3-5 messages for context
+        recent_history = conversation_history[-5:] if len(conversation_history) > 5 else conversation_history
+        context_lines = []
+        for msg in recent_history:
+            role = msg.get('role', 'user')
+            content = msg.get('content', '')
+            if len(content) > 300:  # Truncate very long messages
+                content = content[:300] + "..."
+            context_lines.append(f"{role.upper()}: {content}")
+        
+        logger.info(f"📜 Conversation history provided: {len(recent_history)} messages")
+        for i, line in enumerate(context_lines):
+            logger.info(f"  [{i+1}] {line[:150]}...")
+        
+        conversation_context = f"""
+⚠️ CONVERSATION HISTORY (for resolving references):
+{chr(10).join(context_lines)}
+
+⚠️ CRITICAL: When user refers to "your recommendation", "primary option", "festival-aligned option", etc.:
+- LOOK AT THE ASSISTANT'S LAST MESSAGE ABOVE
+- Find the specific dates mentioned (e.g., "June 27-30", "May 2-5")
+- Extract THOSE exact dates as start_date and end_date
+- DO NOT make up dates - use ONLY what was explicitly mentioned
+
+"""
+        
+        # Check if current message is accepting a recommendation
+        message_lower = message.lower()
+        acceptance_phrases = [
+            "i'll go with", "i'll take", "i accept", "i choose", "that sounds good",
+            "sounds good", "perfect", "let's go with", "let's do", "yes, i'll go",
+            "primary", "alternative", "festival-aligned", "festival aligned"
+        ]
+        is_accepting_recommendation = any(phrase in message_lower for phrase in acceptance_phrases)
+        
+        if is_accepting_recommendation:
+            logger.info(f"🎯 DETECTED: User is accepting a recommendation!")
+            logger.info(f"📝 User message: '{message}'")
+            logger.info(f"🔍 Will attempt to extract dates from conversation history")
+            
+            # Programmatically extract dates when user accepts a recommendation
+            # Look for date patterns in conversation history
+            import re
+            dates_found = {}
+            
+            # Search conversation history for date patterns
+            for msg_line in context_lines:
+                # Pattern: "June 27-30, 2026" or "June 2-5"
+                date_patterns = [
+                    r'(\w+)\s+(\d{1,2})-(\d{1,2}),?\s*(\d{4})',  # "June 27-30, 2026"
+                    r'(\w+)\s+(\d{1,2})-(\d{1,2})',               # "June 27-30"
+                ]
+                
+                for pattern in date_patterns:
+                    matches = re.findall(pattern, msg_line)
+                    for match in matches:
+                        if len(match) == 4:  # Has year
+                            month_str, start_day, end_day, year = match
+                        else:  # No year, use current year
+                            month_str, start_day, end_day = match
+                            year = str(current_year)
+                        
+                        # Check if this is the option user is selecting
+                        option_type = None
+                        msg_lower = msg_line.lower()
+                        if 'primary' in msg_lower:
+                            option_type = 'primary'
+                        elif 'festival' in msg_lower:
+                            option_type = 'festival'
+                        elif 'alternative' in msg_lower:
+                            option_type = 'alternative'
+                        
+                        if option_type:
+                            dates_found[option_type] = {
+                                'month': month_str,
+                                'start_day': int(start_day),
+                                'end_day': int(end_day),
+                                'year': int(year)
+                            }
+                            logger.info(f"  📅 Found {option_type} dates: {month_str} {start_day}-{end_day}, {year}")
+            
+            # Determine which option user is selecting
+            selected_dates = None
+            if 'primary' in message_lower and 'primary' in dates_found:
+                selected_dates = dates_found['primary']
+                logger.info(f"  ✅ User selected PRIMARY dates")
+            elif 'festival' in message_lower and 'festival' in dates_found:
+                selected_dates = dates_found['festival']
+                logger.info(f"  ✅ User selected FESTIVAL dates")
+            elif 'alternative' in message_lower and 'alternative' in dates_found:
+                selected_dates = dates_found['alternative']
+                logger.info(f"  ✅ User selected ALTERNATIVE dates")
+            elif len(dates_found) == 1:
+                # Only one option available, use it
+                selected_dates = list(dates_found.values())[0]
+                logger.info(f"  ✅ Only one option available, using it")
+            
+            # Convert to date objects
+            if selected_dates:
+                from datetime import datetime as dt
+                month_map = {
+                    'january': 1, 'february': 2, 'march': 3, 'april': 4,
+                    'may': 5, 'june': 6, 'july': 7, 'august': 8,
+                    'september': 9, 'october': 10, 'november': 11, 'december': 12,
+                    'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'jun': 6,
+                    'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12
+                }
+                month_num = month_map.get(selected_dates['month'].lower())
+                
+                if month_num:
+                    programmatic_start = date(selected_dates['year'], month_num, selected_dates['start_day'])
+                    programmatic_end = date(selected_dates['year'], month_num, selected_dates['end_day'])
+                    logger.info(f"  🎯 PROGRAMMATICALLY EXTRACTED: {programmatic_start} to {programmatic_end}")
+                    
+                    # Store for later use
+                    extracted_dates_override = {
+                        'start_date': programmatic_start,
+                        'end_date': programmatic_end
+                    }
+                else:
+                    extracted_dates_override = None
+            else:
+                extracted_dates_override = None
+                logger.warning(f"  ⚠️  Could not programmatically extract dates")
+        else:
+            extracted_dates_override = None
+    
+    # Build extraction prompt based on whether user is accepting a recommendation
+    if is_accepting_recommendation:
+        extraction_prompt = f"""🚨 USER IS ACCEPTING A DATE RECOMMENDATION 🚨
+
+CONVERSATION HISTORY:
+{conversation_context}
+
+CURRENT MESSAGE:
+{message}
+
+YOUR TASK:
+1. Look at the ASSISTANT's previous messages in the conversation history above
+2. Find date recommendations like:
+   - "June 2-5, 2026"
+   - "June 27-30, 2026"
+   - Any pattern like "Month Day-Day, Year" or "Month Day-Day"
+3. The user is accepting one of these dates by saying: "{message}"
+4. Determine which option they're accepting:
+   - If they say "primary", find dates near "Primary recommendation"
+   - If they say "festival" or "festival-aligned", find dates near "Festival-aligned option"
+   - If they say "alternative", find dates near "Alternative option"
+5. Extract THOSE EXACT DATES as start_date and end_date in YYYY-MM-DD format
+
+EXAMPLE FROM THIS CONVERSATION:
+If you see "Festival-aligned option: June 27-30, 2026" in the conversation
+And user says "I'll go with festival-aligned"
+Then extract: {{"start_date": "2026-06-27", "end_date": "2026-06-30"}}
+
+Return JSON with ALL trip fields, but especially start_date and end_date from the conversation history.
+
+Current year: {current_year}
+Current date: {current_date_str}"""
+    else:
+        extraction_prompt = f"""Extract trip planning information from this message. Return ONLY valid JSON.
+{conversation_context}
 
 ⚠️ IMPORTANT DATE CONTEXT:
 - Current date: {current_date_str}
@@ -433,21 +604,6 @@ async def _extract_trip_entities(message: str) -> Dict[str, Any]:
 - DO NOT extract start_date if ONLY a month/season is mentioned
 - DO NOT assume the 1st of the month if no day is given
 - DO NOT extract dates from exploratory/uncertain language
-
-⚠️ SPECIAL CASE - User Accepting Recommended Dates:
-- If user says "I'll go with your primary recommendation", "I'll go with your Primary", "That sounds good", "I'll take that", etc.
-- LOOK at the conversation history to find what dates were recommended
-- If multiple options (Primary/Alternative), extract the one user selected
-- EXTRACT those specific dates as start_date and end_date
-- Example 1: Assistant said "🌟 Primary: May 2-5, 2026" and user says "I'll go with your primary recommendation"
-  → Extract start_date: "2026-05-02", end_date: "2026-05-05"
-- Example 2: Assistant said "Primary: May 2-5, Alternative: May 12-15" and user says "I'll take the alternative"
-  → Extract start_date: "2026-05-12", end_date: "2026-05-15"
-
-🚨 CRITICAL: When user says "primary recommendation", look for "Primary recommendation:" in conversation history
-- Find the line like "🌟 **Primary recommendation: May 2-5, 2026**"
-- Extract THOSE dates (May 2-5), NOT any other dates
-- DO NOT make up random dates like April 15-18 if they were never mentioned
 
 ✅ EXTRACT start_date (specific dates):
   * "On May 15th" → start_date: "2026-05-15"
@@ -519,6 +675,8 @@ Return ONLY the JSON object, no explanation."""
         
         entities = json.loads(content)
         
+        logger.info(f"🔍 RAW EXTRACTED ENTITIES: {json.dumps(entities, indent=2)}")
+        
         # Clean up and validate extracted data
         cleaned = {}
         
@@ -534,49 +692,62 @@ Return ONLY the JSON object, no explanation."""
         current_year = datetime.now().year
         for date_field in ['start_date', 'end_date']:
             date_str = entities.get(date_field)
+            logger.info(f"🗓️  Processing {date_field}: raw value = {date_str}")
+            
             if date_str and date_str != "null":
                 try:
                     parsed_date = date.fromisoformat(str(date_str))
+                    logger.info(f"  ✓ Parsed as date: {parsed_date}")
                     
                     # ⚠️ VALIDATION: Reject dates that are 1st of the month if message doesn't contain day number
                     # This catches cases where LLM defaulted to 1st when only month was mentioned
                     if parsed_date.day == 1:
-                        logger.info(f"🔍 DEBUG: Date is 1st of month, checking message: '{message}'")
+                        logger.info(f"  ⚠️  Date is 1st of month, validating if day was explicitly mentioned...")
+                        logger.info(f"  📝 Message: '{message}'")
                         # Check if message contains any day number references (excluding context words)
                         import re
                         # Look for standalone numbers 1-31 that could be days
                         # Exclude numbers that are clearly years (e.g., 2026)
                         day_pattern = r'\b(1st|first|one|[1-9]|[12][0-9]|3[01])(st|nd|rd|th)?\s*(of)?\s*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)?'
                         matches = re.findall(day_pattern, message.lower(), re.IGNORECASE)
-                        logger.info(f"🔍 DEBUG: Regex matches found: {matches}")
+                        logger.info(f"  🔍 Day pattern matches: {matches}")
                         
                         # Filter out matches that are years or unrelated numbers
                         has_day_in_message = False
                         for match in matches:
                             number_part = match[0]
-                            logger.info(f"🔍 DEBUG: Checking match {match}, number_part={number_part}, has_ordinal={bool(match[1])}, has_month={bool(match[3])}")
+                            logger.info(f"  🔍 Checking match {match}, number={number_part}, ordinal={bool(match[1])}, month={bool(match[3])}")
                             # If number is followed by a month name or ordinal suffix, it's likely a day
                             if match[1] or match[3]:  # has ordinal (st/nd/rd/th) or month name
                                 has_day_in_message = True
-                                logger.info(f"🔍 DEBUG: Found valid day reference in match: {match}")
+                                logger.info(f"  ✓ Found valid day reference: {match}")
                                 break
                         
-                        logger.info(f"🔍 DEBUG: has_day_in_message = {has_day_in_message}")
+                        logger.info(f"  � has_day_in_message = {has_day_in_message}")
                         if not has_day_in_message:
-                            logger.warning(f"⚠️ Rejected date {parsed_date} - defaulted to 1st but no specific day mentioned in message: '{message}'")
-                            logger.info(f"🔍 Date field '{date_field}' skipped due to validation")
+                            logger.warning(f"  ❌ REJECTED: Date {parsed_date} defaulted to 1st but no day mentioned in '{message[:100]}'")
                             continue  # Skip this date, don't add it to cleaned
+                        else:
+                            logger.info(f"  ✓ ACCEPTED: Day was explicitly mentioned")
                     
                     # ⚠️ CRITICAL: Validate year - must be current year or later
                     if parsed_date.year < current_year:
-                        logger.warning(f"⚠️ Extracted date {parsed_date} is in the past (year {parsed_date.year} < {current_year})")
-                        logger.warning(f"🔧 Auto-correcting to year {current_year}")
+                        logger.warning(f"  ⚠️  Date {parsed_date} is in past year {parsed_date.year}, correcting to {current_year}")
                         # Replace year with current year
                         parsed_date = parsed_date.replace(year=current_year)
                     
+                    logger.info(f"  ✅ FINAL {date_field}: {parsed_date}")
                     cleaned[date_field] = parsed_date
                 except Exception as e:
-                    logger.warning(f"Failed to parse date: {date_str} - {e}")
+                    logger.warning(f"  ❌ Failed to parse date '{date_str}': {e}")
+        
+        # Override with programmatically extracted dates if available
+        if extracted_dates_override:
+            logger.info(f"  🔧 OVERRIDING with programmatically extracted dates:")
+            logger.info(f"     start_date: {extracted_dates_override.get('start_date')}")
+            logger.info(f"     end_date: {extracted_dates_override.get('end_date')}")
+            cleaned['start_date'] = extracted_dates_override['start_date']
+            cleaned['end_date'] = extracted_dates_override['end_date']
         
         # List fields - ensure they're lists
         for list_field in ['interests', 'dietary_restrictions', 
@@ -899,7 +1070,21 @@ async def message(
             # Count entity extraction as a budgeted LLM call (it may call LLM internally).
             if budget.allow(1):
                 budget.consume(1)
-                entities = await _extract_trip_entities(payload.message)
+                # ✅ FIX: Pass conversation history to entity extraction for context
+                # Build conversation history in the correct format
+                conversation_for_extraction = []
+                for msg in session_states[user_id]["conversation_thread_history"]:
+                    if hasattr(msg, 'type'):
+                        # LangChain message object
+                        role = 'user' if msg.type == 'human' else 'assistant'
+                        content = msg.content if hasattr(msg, 'content') else str(msg)
+                    else:
+                        # Dict format - conversation_thread_history uses 'message' key
+                        role = msg.get('role', 'user')
+                        content = msg.get('message', msg.get('content', str(msg)))  # Try 'message' first, then 'content'
+                    conversation_for_extraction.append({"role": role, "content": content})
+                
+                entities = await _extract_trip_entities(payload.message, conversation_for_extraction)
                 logger.info(f"🔍 Entities extracted: {entities}")
             else:
                 logger.warning("⚠️  Budget exceeded: skipping entity extraction")
@@ -1019,30 +1204,34 @@ async def message(
 
     # Compose assistant text
     text = agent_result.get("text") or agent_result.get("reply") or "Okay."
-    session_states[user_id]["conversation_thread_history"].append(
-        {"role": "assistant", "message": text}
-    )
-    logger.info(f"💬 Assistant response: {text[:100]}{'...' if len(text) > 100 else ''}")
-
+    original_text = text  # Save original before any corrections
+    
     # ⚠️ CRITICAL FIX: Extract dates from AI's own response when confirming user acceptance
     # This handles cases like "I'll go with your primary recommendation"
     # where the user message doesn't contain dates, but the AI response does
+    # DO THIS BEFORE any response correction logic!
     try:
         import re
         from datetime import datetime as dt
         
         # Check if this is a date confirmation response
         confirmation_patterns = [
+            # With bold formatting
             r"Let's proceed with \*\*(.+?)\*\*",  # "Let's proceed with **May 2-5, 2026**"
             r"Perfect! .+?with \*\*(.+?)\*\*",    # "Perfect! ... with **May 2-5, 2026**"
             r"Excellent! .+?with \*\*(.+?)\*\*",  # "Excellent! ... with **May 2-5, 2026**"
+            # Without bold formatting
+            r"Let's proceed with ([A-Za-z]+\s+\d{1,2}-\d{1,2},?\s+\d{4})",  # "Let's proceed with June 27-30, 2026"
+            r"Perfect! .+?with ([A-Za-z]+\s+\d{1,2}-\d{1,2},?\s+\d{4})",    # "Perfect! ... with June 27-30, 2026"
+            r"Excellent! .+?with ([A-Za-z]+\s+\d{1,2}-\d{1,2},?\s+\d{4})",  # "Excellent! ... with June 27-30, 2026"
         ]
         
         date_text = None
         for pattern in confirmation_patterns:
-            match = re.search(pattern, text)
+            match = re.search(pattern, original_text)
             if match:
                 date_text = match.group(1)
+                logger.info(f"🔍 Found date confirmation in AI response: '{date_text}'")
                 break
         
         if date_text:
@@ -1083,6 +1272,58 @@ async def message(
         logger.warning(f"⚠️ Date extraction from AI response failed: {e}")
         # Don't fail the request if date extraction fails
         pass
+    
+    # 🚨 CRITICAL ENFORCEMENT: Block planning offers if essential info missing
+    # This is a code-level safety net in addition to prompt rules
+    if trip_context and flow_manager:
+        # Check if AI is trying to offer planning
+        planning_offer_phrases = [
+            "shall i create",
+            "ready to create",
+            "i can now create",
+            "let me create",
+            "i have everything needed",
+            "i now have everything",
+            "ready to plan",
+            "shall i proceed",
+            "let's proceed with your itinerary",
+            "would you like me to create"
+        ]
+        
+        text_lower = text.lower()
+        is_offering_planning = any(phrase in text_lower for phrase in planning_offer_phrases)
+        
+        if is_offering_planning:
+            # Check what's actually missing
+            missing_essential = trip_context.get_missing_essential_fields()
+            
+            if missing_essential:
+                # BLOCK the planning offer and replace with request for missing info
+                missing_names = [field['field'] for field in missing_essential]
+                logger.warning(f"🚨 BLOCKED: AI tried to offer planning but missing: {', '.join(missing_names)}")
+                
+                # Build corrected response asking for missing information
+                missing_questions = []
+                for field in missing_essential:
+                    missing_questions.append(field['question'])
+                
+                # Count how many are missing
+                if len(missing_questions) == 1:
+                    corrected_text = f"Great! Before I create your itinerary, I need one more detail:\n\n• {missing_questions[0]}"
+                elif len(missing_questions) == 2:
+                    corrected_text = f"Perfect! Before I create your itinerary, I need two more details:\n\n• {missing_questions[0]}\n• {missing_questions[1]}"
+                else:
+                    questions_list = '\n• '.join(missing_questions)
+                    corrected_text = f"Excellent! Before I create your itinerary, I need a few more details:\n\n• {questions_list}"
+                
+                # Replace the AI's response with corrected version
+                text = corrected_text
+                logger.info(f"✅ Response corrected to ask for missing: {', '.join(missing_names)}")
+    
+    session_states[user_id]["conversation_thread_history"].append(
+        {"role": "assistant", "message": text}
+    )
+    logger.info(f"💬 Assistant response: {text[:100]}{'...' if len(text) > 100 else ''}")
 
     # ---- Persist ASSISTANT message to DB (disabled - using in-memory only)
     if ENABLE_DB_PERSISTENCE:

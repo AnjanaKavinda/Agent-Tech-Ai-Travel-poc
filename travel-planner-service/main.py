@@ -767,7 +767,8 @@ async def plan_experience(
             return PlannerResponse(itinerary=[], errors={"transport": "no_candidates: sightseeing and dining lists are empty"})
 
         # Merge, deduplicate, and rank candidates
-        merged = _merge_dedupe_fallback([sights_items, dining_items])
+        # ✅ FIX: Pass lists as separate arguments, not as a list of lists
+        merged = _merge_dedupe_fallback(sights_items, dining_items)
         ranked = _rank_fallback(merged, req.prefs)
         selected = ranked[:min(RESULT_LIMIT, 12)]
 
@@ -1067,52 +1068,6 @@ async def plan_experience(
         errors={},
         accommodations=accommodations_data,
         accommodation_summary=accommodation_summary_data
-    )
-
-# ==============================================================================
-# Legacy endpoints (unchanged signatures) to keep your FE working
-# ==============================================================================
-from models import (
-    ManageDayWiseItineraryRequest, ManageDayWiseItineraryResponse,
-    GetUpdatedStateResponse, GetUpdatedStateRequest,
-)
-
-@app.post("/manage_day_wise_itinerary", response_model=ManageDayWiseItineraryResponse, deprecated=True, status_code=410)
-async def manage_day_wise_itinerary(req: ManageDayWiseItineraryRequest):
-    """
-    DEPRECATED: This endpoint is no longer supported as of v1.3.0.
-    
-    Please migrate to the new /plan_experience endpoint which supports:
-    - Multi-city itineraries
-    - Parallel processing for faster response times
-    - Better caching and reliability
-    - Simplified request/response schemas
-    
-    Migration guide: See REFACTORING_SUMMARY.md
-    """
-    logger.warning("DEPRECATED: manage_day_wise_itinerary called", extra=_ctx(user_id=req.user_id, deprecated=True))
-    
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "error": "endpoint_deprecated",
-            "message": "This endpoint has been deprecated. Please use /plan_experience instead.",
-            "migration_url": "https://github.com/your-repo/travel-planner-service/blob/main/REFACTORING_SUMMARY.md",
-            "deprecated_since": "v1.3.0"
-        }
-    )
-
-@app.post("/get_updated_state", response_model=GetUpdatedStateResponse)
-async def get_updated_state(req: GetUpdatedStateRequest):
-    logger.info("legacy get_updated_state called", extra=_ctx(user_id=req.user_id))
-    state = get_user_state(req.user_id)
-    if not state:
-        state = await create_fresh_state(req.user_id)
-    return GetUpdatedStateResponse(
-        user_id=req.user_id,
-        raw_experience_response=state.get("raw_experience_response"),
-        raw_itinerary_response=state.get("raw_itinerary_response"),
-        ideal_route_object=state.get("ideal_route_object"),
     )
 
 # ==============================================================================

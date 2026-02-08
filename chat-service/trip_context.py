@@ -229,8 +229,8 @@ class ComprehensiveTripContext(BaseModel):
     
     class Config:
         json_encoders = {
-            date: lambda v: v.isoformat() if v else None,
-            datetime: lambda v: v.isoformat() if v else None,
+            date: lambda v: v.isoformat() if v and hasattr(v, 'isoformat') else (v if isinstance(v, str) else None),
+            datetime: lambda v: v.isoformat() if v and hasattr(v, 'isoformat') else (v if isinstance(v, str) else None),
         }
         use_enum_values = True
     
@@ -321,6 +321,22 @@ class ComprehensiveTripContext(BaseModel):
             missing.append({
                 "field": "budget",
                 "question": "What's your approximate budget? 💰"
+            })
+        
+        # ✅ CRITICAL: Add travelers check - essential for accurate planning
+        # Check if 'num_travelers' was explicitly provided (not just default value)
+        travelers_provided = 'num_travelers' in self.fields_collected or (
+            self.travelers and (
+                self.travelers.adults != 1 or  # Default is 1, so if it's different, user provided it
+                self.travelers.children > 0 or 
+                self.travelers.infants > 0
+            )
+        )
+        
+        if not travelers_provided:
+            missing.append({
+                "field": "travelers",
+                "question": "How many people are traveling? 👥"
             })
         
         return missing
@@ -471,7 +487,8 @@ class ComprehensiveTripContext(BaseModel):
             Completion percentage (0-100)
         """
         # Phase 1: Essential fields (50% weight)
-        phase1_fields = ['destination', 'duration_days', 'start_date', 'budget.total']
+        # ✅ UPDATED: Added travelers to essential fields (5 total now)
+        phase1_fields = ['destination', 'duration_days', 'start_date', 'budget.total', 'travelers']
         phase1_filled = 0
         
         if self.destination:
@@ -481,6 +498,16 @@ class ComprehensiveTripContext(BaseModel):
         if self.start_date:
             phase1_filled += 1
         if self.budget.total:
+            phase1_filled += 1
+        # Check if travelers info was explicitly provided (not just default)
+        travelers_provided = 'num_travelers' in self.fields_collected or (
+            self.travelers and (
+                self.travelers.adults != 1 or  # Default is 1
+                self.travelers.children > 0 or 
+                self.travelers.infants > 0
+            )
+        )
+        if travelers_provided:
             phase1_filled += 1
         
         phase1_score = (phase1_filled / len(phase1_fields)) * 50
