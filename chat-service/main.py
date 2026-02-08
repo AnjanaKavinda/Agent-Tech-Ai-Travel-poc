@@ -279,6 +279,14 @@ class ServiceClient:
 from db import get_session, ensure_schema  # from your db/session.py
 from repo import upsert_conversation, insert_message
 
+# Import plan data management function
+try:
+    from agent_tools import get_and_clear_plan_data
+except ImportError:
+    # Fallback if import fails
+    def get_and_clear_plan_data(thread_id: str, user_id: str = None):
+        return None
+
 # -----------------------------
 # Config
 # -----------------------------
@@ -301,6 +309,37 @@ ENABLE_ASYNC_PLANNER = os.getenv("ENABLE_ASYNC_PLANNER", "false").lower() == "tr
 
 # Database persistence (disabled for now - using in-memory sessions only)
 ENABLE_DB_PERSISTENCE = False  # Set to True to enable PostgreSQL persistence
+
+# Trip Duration Limits (Beta Release - Resource Management)
+MAX_TRIP_DURATION_DAYS = int(os.getenv("MAX_TRIP_DURATION_DAYS", "14"))
+MIN_TRIP_DURATION_DAYS = int(os.getenv("MIN_TRIP_DURATION_DAYS", "1"))
+WARNING_TRIP_DURATION_DAYS = int(os.getenv("WARNING_TRIP_DURATION_DAYS", "10"))
+
+# -----------------------------
+# Trip Duration Validation
+# -----------------------------
+def validate_trip_duration(duration_days: int) -> tuple[bool, Optional[str], Optional[str]]:
+    """
+    Validate trip duration against configured limits.
+    
+    Returns:
+        tuple: (is_valid, error_message, warning_message)
+        - is_valid: True if duration is within acceptable limits
+        - error_message: Error message if validation fails (hard limit exceeded)
+        - warning_message: Warning message if approaching limits (soft warning)
+    """
+    if duration_days < MIN_TRIP_DURATION_DAYS:
+        return False, f"Trip duration must be at least {MIN_TRIP_DURATION_DAYS} day(s). Please specify a longer trip.", None
+    
+    if duration_days > MAX_TRIP_DURATION_DAYS:
+        return False, f"For this beta release, we support trips up to {MAX_TRIP_DURATION_DAYS} days. Please adjust your trip duration or split it into multiple shorter trips.", None
+    
+    # Soft warning for approaching the limit
+    if duration_days > WARNING_TRIP_DURATION_DAYS:
+        warning = f"Note: Your {duration_days}-day trip is approaching our beta limit of {MAX_TRIP_DURATION_DAYS} days. For best results, consider trips under {WARNING_TRIP_DURATION_DAYS} days."
+        return True, None, warning
+    
+    return True, None, None
 
 # -----------------------------
 # In-memory session state
@@ -856,6 +895,11 @@ async def lifespan(app: FastAPI):
     logger.info(f"⏱️  Session TTL: {SESSION_TTL_SECONDS} seconds")
     logger.info(f"🔗 Planner service: {PLANNER_URL}")
     logger.info("=" * 60)
+    logger.info("🎯 Trip Duration Limits (Beta Release)")
+    logger.info(f"   • Minimum: {MIN_TRIP_DURATION_DAYS} day(s)")
+    logger.info(f"   • Maximum: {MAX_TRIP_DURATION_DAYS} days")
+    logger.info(f"   • Warning threshold: {WARNING_TRIP_DURATION_DAYS} days")
+    logger.info("=" * 60)
     logger.info("✅ Chat Service Ready")
     logger.info("=" * 60)
     
@@ -1003,10 +1047,28 @@ async def message(
                             
                             # Also calculate duration
                             duration = (end_date - start_date).days + 1
+                            
+                            # Validate trip duration
+                            is_valid, error_msg, warning_msg = validate_trip_duration(duration)
+                            if not is_valid:
+                                logger.error(f"❌ Trip duration validation failed: {error_msg}")
+                                # Override with error message but still store the dates
+                                # The AI will inform the user about the limit
+                                if not trip_context.duration_days:
+                                    trip_context.duration_days = duration
+                                # Add error to context for AI to communicate
+                                if hasattr(trip_context, 'validation_errors'):
+                                    trip_context.validation_errors = trip_context.validation_errors or []
+                                    trip_context.validation_errors.append(error_msg)
+                                logger.warning(f"⚠️ Duration {duration} days exceeds limits. User will be notified.")
+                            elif warning_msg:
+                                logger.warning(f"⚠️ {warning_msg}")
+                            
                             if not trip_context.duration_days:
                                 trip_context.duration_days = duration
                             
                             logger.warning(f"🚨 FORCED dates into trip_context: {start_date} to {end_date}")
+                            logger.warning(f"🚨 Duration: {duration} days - Validation: {'✅ PASSED' if is_valid else '❌ FAILED'}")
                             logger.warning(f"🚨 This ensures AI cannot hallucinate different dates!")
                             
                             # Break after finding and setting dates
@@ -1264,11 +1326,22 @@ async def message(
                         
                         # Also calculate duration
                         duration = (trip_context.end_date - trip_context.start_date).days + 1
+                        
+                        # Validate trip duration
+                        is_valid, error_msg, warning_msg = validate_trip_duration(duration)
+                        if not is_valid:
+                            logger.error(f"❌ Trip duration validation failed: {error_msg}")
+                            if hasattr(trip_context, 'validation_errors'):
+                                trip_context.validation_errors = trip_context.validation_errors or []
+                                trip_context.validation_errors.append(error_msg)
+                        elif warning_msg:
+                            logger.warning(f"⚠️ {warning_msg}")
+                        
                         if not trip_context.duration_days:
                             trip_context.duration_days = duration
                         
                         logger.info(f"✅ Extracted dates from AI response: {start_date_str} to {end_date_str}")
-                        logger.info(f"📅 Trip context updated with confirmed dates")
+                        logger.info(f"📅 Trip context updated with confirmed dates (Duration: {duration} days - {'✅ Valid' if is_valid else '❌ Exceeds limit'})")
     except Exception as e:
         logger.warning(f"⚠️ Date extraction from AI response failed: {e}")
         # Don't fail the request if date extraction fails

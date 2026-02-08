@@ -310,7 +310,7 @@ class ConversationalFlowManager:
             },
             "travelers": self.context.travelers.total_travelers,
             "interests": self.context.interests,
-            "style": self.context.travel_style.value if self.context.travel_style else None,
+            "style": (self.context.travel_style.value if hasattr(self.context.travel_style, 'value') else self.context.travel_style) if self.context.travel_style else None,
             "completion": self.context.completion_percentage,
             "phase": self.context.phase_completed
         }
@@ -404,7 +404,9 @@ class ConversationalFlowManager:
             lines.append(f"{self.emojis['interests']} **Interests:** {interests_str}")
         
         if self.context.travel_style:
-            lines.append(f"✈️ **Travel Style:** {self.context.travel_style.value.title()}")
+            # Handle both enum and string values
+            style_value = self.context.travel_style.value if hasattr(self.context.travel_style, 'value') else self.context.travel_style
+            lines.append(f"✈️ **Travel Style:** {style_value.title() if isinstance(style_value, str) else style_value}")
         
         if self.context.must_visit_places:
             places_str = ", ".join(self.context.must_visit_places[:3])

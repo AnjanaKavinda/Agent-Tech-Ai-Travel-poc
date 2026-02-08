@@ -56,7 +56,7 @@ async def get_checkpointer():
     Get or create the checkpointer (PostgreSQL or Memory fallback).
     Called during FastAPI startup to ensure DB connection is ready.
     """
-    global checkpointer
+    global checkpointer, app
     if checkpointer is None:
         if POSTGRES_AVAILABLE:
             logger.info(f"🔧 Initializing PostgreSQL checkpointer: {POSTGRES_URI.split('@')[1]}")
@@ -71,6 +71,12 @@ async def get_checkpointer():
         else:
             logger.warning("⚠️  Using MemorySaver (in-memory only, no persistence)")
             checkpointer = MemorySaver()
+        
+        # Rebuild app with initialized checkpointer
+        logger.info("🔄 Rebuilding LangGraph app with checkpointer...")
+        app = build_app(checkpointer_instance=checkpointer)
+        logger.info("✅ App rebuilt with checkpointer support")
+    
     return checkpointer
 
 from agent_tools import get_user_plan_itinerary_status, assign_to_itinerary_agent, assign_to_experience_agent, itinerary_agent_response_to_supervisor, experience_agent_response_to_supervisor, get_plan_specific_context, internet_access, suggest_experience, plan_experience, get_user_profile_data, get_plan_id_name_map, get_day_wise_itinerary_id_name_map, get_itinerary_specific_context, search_accommodations
@@ -78,6 +84,12 @@ from agent_prompts_schemas import chat_agent_prompt, experience_agent_prompt, it
 from utility_funcs import add_to_memory_fun
 
 from utility_funcs import generate_follow_up_queries
+
+# 🎯 PHASE 1: Import context enrichment module
+from context_enrichment import detect_interests, detect_festival_month, enrich_message_with_context
+
+# 🎯 PHASE 2: Import conversation highlights extraction
+from conversation_highlights import get_conversation_context
 
 # Get current date for intelligent date recommendations
 from datetime import datetime
@@ -315,18 +327,26 @@ chat_agent = create_react_agent(
 # Compile into an optimized app with direct routing
 # OPTIMIZATION: Direct edge from START -> summarize -> chat_agent (no supervisor overhead)
 # NOTE: create_react_agent returns compiled graphs, we add them as named nodes
-app = (
-    StateGraph(GraphState)
-    .add_node("summarize_model_call", summarize_model_call)
-    .add_node("chat_agent", chat_agent)
-    .add_node("experience_agent", experience_agent)
-    .add_node("itinerary_agent", itinerary_agent)
-    .add_edge(START, "summarize_model_call")
-    .add_edge("summarize_model_call", "chat_agent")  # Direct routing (50% fewer calls)
-    .add_edge("experience_agent", "chat_agent")
-    .add_edge("itinerary_agent", "chat_agent")
-    .compile(checkpointer=checkpointer)
-)
+def build_app(checkpointer_instance=None):
+    """
+    Build the LangGraph app with the given checkpointer.
+    This allows us to recompile the app after checkpointer initialization.
+    """
+    return (
+        StateGraph(GraphState)
+        .add_node("summarize_model_call", summarize_model_call)
+        .add_node("chat_agent", chat_agent)
+        .add_node("experience_agent", experience_agent)
+        .add_node("itinerary_agent", itinerary_agent)
+        .add_edge(START, "summarize_model_call")
+        .add_edge("summarize_model_call", "chat_agent")  # Direct routing (50% fewer calls)
+        .add_edge("experience_agent", "chat_agent")
+        .add_edge("itinerary_agent", "chat_agent")
+        .compile(checkpointer=checkpointer_instance)
+    )
+
+# Initial compilation (without checkpointer)
+app = build_app(checkpointer_instance=None)
 
 logger.info("🚀 LangGraph optimizations applied:")
 logger.info("  ✅ Removed redundant supervisor (50% fewer API calls)")
@@ -424,6 +444,119 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
                 logger.warning(f"❌ Failed to fetch festival data: {e}")
         else:
             logger.info("ℹ️ No specific month or festival detected in message")
+    
+    # 🎯 PHASE 1: ENHANCED CONTEXT ENRICHMENT
+    # Auto-detect interests and enrich message with intelligent context
+    trip_context = config_for_this_user.get('trip_context')
+    
+    # 🎯 PHASE 2: CONVERSATION HIGHLIGHTS EXTRACTION
+    # Extract key facts from conversation history for better context awareness
+    logger.info("🔍 PHASE 2: Starting conversation highlights extraction")
+    conversation_highlights_text = ""
+    try:
+        # Get conversation history from checkpointer (if available)
+        thread_id = config_for_this_user.get('thread_id')
+        
+        # Access global checkpointer (not app.checkpointer which is None from compile time)
+        global checkpointer
+        
+        # Debug logging
+        logger.info(f"🔍 Phase 2 check: thread_id={thread_id}")
+        logger.info(f"🔍 Global checkpointer type: {type(checkpointer).__name__ if checkpointer else 'None'}")
+        
+        if thread_id and checkpointer:
+            # Get state from checkpointer directly
+            config_dict = {"configurable": {"thread_id": thread_id}}
+            logger.info(f"🔍 Attempting to get state for thread: {thread_id}")
+            
+            try:
+                # List checkpoints for this thread to get the latest checkpoint
+                checkpoints = []
+                async for checkpoint_tuple in checkpointer.alist(config_dict):
+                    checkpoints.append(checkpoint_tuple)
+                
+                logger.info(f"🔍 Found {len(checkpoints)} checkpoints for thread")
+                
+                if checkpoints:
+                    # Get the most recent checkpoint (first in list)
+                    latest_checkpoint = checkpoints[0]
+                    logger.info(f"🔍 Latest checkpoint has {len(latest_checkpoint.checkpoint.get('channel_values', {}).get('messages', []))} messages")
+                    
+                    # Extract messages from checkpoint
+                    messages = latest_checkpoint.checkpoint.get('channel_values', {}).get('messages', [])
+                    
+                    if messages:
+                        # Convert to dict format
+                        message_history = []
+                        for msg in messages:
+                            if hasattr(msg, 'content') and hasattr(msg, 'type'):
+                                role = 'user' if msg.type == 'human' else 'assistant'
+                                message_history.append({
+                                    'role': role,
+                                    'content': msg.content
+                                })
+                        
+                        # Extract highlights
+                        if len(message_history) > 0:
+                            highlights_dict, conversation_highlights_text = get_conversation_context(
+                                message_history,
+                                max_messages=10
+                            )
+                            
+                            if conversation_highlights_text:
+                                logger.info(f"📝 Extracted conversation highlights: {len(highlights_dict)} fact categories")
+                            else:
+                                logger.info("ℹ️ No highlights extracted (empty result)")
+                    else:
+                        logger.info("ℹ️ Checkpoint has no messages")
+                else:
+                    logger.info("ℹ️ No checkpoints found for thread")
+                    
+            except Exception as state_ex:
+                logger.warning(f"⚠️ Error getting state from checkpointer: {state_ex}", exc_info=True)
+        else:
+            if not thread_id:
+                logger.info("ℹ️ No thread_id provided")
+            if not checkpointer:
+                logger.info("ℹ️ Global checkpointer not initialized yet")
+    except Exception as e:
+        logger.warning(f"⚠️ Could not extract conversation highlights: {e}", exc_info=True)
+    
+    if trip_context:
+        # Step 1: Auto-detect interests from message
+        detected_interests = detect_interests(message, trip_context.interests)
+        if detected_interests:
+            trip_context.interests.extend(detected_interests)
+            
+            # Auto-add cultural interest when festival mentioned
+            festival_result = detect_festival_month(message)
+            if festival_result and 'culture' not in trip_context.interests:
+                trip_context.interests.extend(['culture', 'festivals'])
+                logger.info(f"✨ Auto-added: culture, festivals (festival detected)")
+        
+        # Step 2: Enrich message with interests context
+        # Extract festival context from enhanced_message if it was added
+        festival_ctx = None
+        if enhanced_message != message:
+            # Festival context was added, extract it
+            parts = enhanced_message.split('\n\n')
+            if len(parts) > 1:
+                festival_ctx = '\n\n'.join(parts[1:])
+        
+        # Re-enrich with comprehensive context (interests + festivals + conversation highlights)
+        enhanced_message, num_blocks = enrich_message_with_context(
+            message,
+            trip_context,
+            festival_context=festival_ctx
+        )
+        
+        # Step 3: Add conversation highlights if available
+        if conversation_highlights_text:
+            enhanced_message = f"{enhanced_message}\n\n{conversation_highlights_text}"
+            num_blocks += 1
+            logger.info(f"📝 Added conversation highlights block")
+        
+        logger.info(f"✅ Context enrichment complete: {len(trip_context.interests)} interests, {num_blocks} context blocks")
     
     # OPTIMIZATION: Wrap in try-except for robust error handling
     try:
