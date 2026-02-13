@@ -556,6 +556,45 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
             num_blocks += 1
             logger.info(f"📝 Added conversation highlights block")
         
+        # Step 4: Add semantic memory context from past trips (Phase 3)
+        memory_context = config_for_this_user.get("memory_context", [])
+        memory_context_text = config_for_this_user.get("memory_context_text", "")
+        
+        if memory_context:
+            try:
+                from memory_enrichment import (
+                    extract_user_preferences, 
+                    generate_memory_summary,
+                    should_inject_memory,
+                    extract_key_insights
+                )
+                
+                # Check if memories are relevant enough to inject
+                if should_inject_memory(memory_context, min_relevance=0.7):
+                    preferences = extract_user_preferences(memory_context)
+                    memory_summary = generate_memory_summary(preferences, memory_context)
+                    
+                    if memory_summary:
+                        enhanced_message = f"{enhanced_message}\n{memory_summary}"
+                        num_blocks += 1
+                        
+                        # Log insights for debugging
+                        insights = extract_key_insights(memory_context)
+                        logger.info(
+                            f"🧠 Added semantic memory context: "
+                            f"{insights.get('total_memories', 0)} memories, "
+                            f"{insights.get('high_relevance_count', 0)} high relevance, "
+                            f"avg score {insights.get('avg_relevance', 0):.2f}"
+                        )
+                        if insights.get('destinations_found'):
+                            logger.info(f"   Past destinations: {', '.join(insights['destinations_found'])}")
+                        if insights.get('interests_found'):
+                            logger.info(f"   Known interests: {', '.join(insights['interests_found'])}")
+                else:
+                    logger.info(f"ℹ️ Semantic memory found but relevance too low (skipped)")
+            except Exception as mem_ex:
+                logger.warning(f"⚠️ Error enriching with semantic memory: {mem_ex}", exc_info=True)
+        
         logger.info(f"✅ Context enrichment complete: {len(trip_context.interests)} interests, {num_blocks} context blocks")
     
     # OPTIMIZATION: Wrap in try-except for robust error handling

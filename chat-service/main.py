@@ -129,6 +129,8 @@ try:
         """Wrapper to match the multi_agents.invoke_agent signature."""
         # Get trip_context first so we can pass it to config
         trip_context = state.get("trip_context")
+        memory_context = state.get("memory_context", [])
+        memory_context_text = state.get("memory_context_text", "")
         
         config_for_this_user = {
             "user_id": user_id,
@@ -136,6 +138,8 @@ try:
             "experiences": None,  # Travel plan data (to be fetched from planner service)
             "itinerary": None,    # Itinerary data (to be fetched from planner service)
             "trip_context": trip_context,  # ✅ FIX: Add trip_context so tools can access destination, dates, budget, etc.
+            "memory_context": memory_context,  # ✅ PHASE 3: Semantic memory results
+            "memory_context_text": memory_context_text,  # ✅ PHASE 3: Formatted memory text
             **state.get("user_config", {})
         }
         
@@ -1421,21 +1425,25 @@ async def message(
         except Exception as e:
             logger.error(f"❌ Database error (assistant msg): {e}")
 
-    # ---- Store this turn into Memory DB (async best-effort)
+    # ---- Store this turn into Memory DB (fire-and-forget, non-blocking)
     if ENABLE_MEMORY:
-        try:
-            logger.info(f"💾 Storing conversation turn to memory service...")
-            await add_to_memory_fun(
-                model_response=text,
-                user_response=payload.message,
-                user_id=user_id,
-                thread_id=thread_id,
-                meta={"source": "chat-service", "idempotency_key": idempotency_key or ""},
-            )
-            logger.info(f"✅ Memory stored successfully")
-        except Exception as e:
-            logger.warning(f"⚠️  Memory storage failed: {e}")
-            pass
+        async def _store_memory_background():
+            """Background task to store memory without blocking response"""
+            try:
+                logger.info(f"💾 Storing conversation turn to memory service...")
+                await add_to_memory_fun(
+                    model_response=text,
+                    user_response=payload.message,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    meta={"source": "chat-service", "idempotency_key": idempotency_key or ""},
+                )
+                logger.info(f"✅ Memory stored successfully")
+            except Exception as e:
+                logger.warning(f"⚠️  Memory storage failed: {e}")
+        
+        # Fire and forget - don't wait for completion
+        asyncio.create_task(_store_memory_background())
 
     # Shape response (plain dict)
     _meta = agent_result.get("meta", {}) or {}

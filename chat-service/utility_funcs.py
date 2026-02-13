@@ -45,7 +45,10 @@ async def connect_database() -> None:
     # Ensure tables exist (no-op after first time)
     await ensure_schema()
 
-MEMO_BASE_URL = "http://0.0.0.0:8009"
+# Memory service URL (Docker internal networking)
+MEMO_BASE_URL = os.getenv("MEMORY_SERVICE_URL", "http://memory-service:8000")
+SERVICE_TOKEN = os.getenv("SERVICE_TOKEN", "internal")
+
 async def add_to_memory_fun(
     model_response: str,
     user_response: str,
@@ -66,6 +69,9 @@ async def add_to_memory_fun(
     """
 
     endpoint = f"{MEMO_BASE_URL}/add_to_memory"
+    logger.info(f"🔵 add_to_memory_fun called - endpoint: {endpoint}")
+    logger.info(f"🔵 Payload: user_id={user_id}, thread_id={thread_id}")
+    
     payload = {
         "model_response": model_response,
         "user_response": user_response,
@@ -73,15 +79,23 @@ async def add_to_memory_fun(
         "thread_id": thread_id,
         "meta": meta or {},
     }
+    
+    headers = {"X-Service-Auth": SERVICE_TOKEN}
 
-    timeout = aiohttp.ClientTimeout(total=6)
+    timeout = aiohttp.ClientTimeout(total=60)  # Increased for CPU embeddings
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
-            async with session.post(endpoint, json=payload) as response:
+            logger.info(f"🔵 Sending POST to {endpoint}")
+            async with session.post(endpoint, json=payload, headers=headers) as response:
                 response.raise_for_status()  # Raise an exception for bad status codes (4xx or 5xx)
-                return await response.json()
+                result = await response.json()
+                logger.info(f"✅ Memory service response: {result}")
+                return result
         except aiohttp.ClientError as e:
             logger.error(f"❌ Error calling {endpoint}: {e}")
+            return {"error": str(e)}
+        except Exception as e:
+            logger.error(f"❌ Unexpected error in add_to_memory_fun: {e}", exc_info=True)
             return {"error": str(e)}
 
 async def search_memory_fun(queries, user_id, thread_id, top_k: int = 8):
@@ -100,14 +114,16 @@ async def search_memory_fun(queries, user_id, thread_id, top_k: int = 8):
     payload = {
         "query": queries,
         "user_id": user_id,
-    "thread_id": thread_id,
-    "top_k": top_k,
+        "thread_id": thread_id,
+        "top_k": top_k,
     }
+    
+    headers = {"X-Service-Auth": SERVICE_TOKEN}
 
     timeout = aiohttp.ClientTimeout(total=6)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
-            async with session.post(endpoint, json=payload) as response:
+            async with session.post(endpoint, json=payload, headers=headers) as response:
                 response.raise_for_status()
                 return await response.json()
         except aiohttp.ClientError as e:
@@ -510,58 +526,9 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
 
 
 
-# ==============================================================================
-# Memory service integration
-# ==============================================================================
-MEMO_BASE_URL = os.getenv("MEMO_BASE_URL", "http://localhost:8009")
-MEMO_SERVICE_TOKEN = os.getenv("MEMO_SERVICE_TOKEN", "internal")
+# Duplicate memory functions removed - using definitions from lines 48-120
 
-async def add_to_memory_fun(model_response: str, user_response: str, user_id: str, thread_id: str, meta: Dict[str, Any] | None = None):
-    endpoint = f"{MEMO_BASE_URL}/add_to_memory"
-    payload = {
-        "model_response": model_response,
-        "user_response": user_response,
-        "user_id": user_id,
-        "thread_id": thread_id,
-        "meta": meta or {},
-    }
-    headers = {"X-Service-Auth": MEMO_SERVICE_TOKEN}
-
-    logger.debug(f"📞 Calling memory service: add_to_memory (user: {user_id}, thread: {thread_id})")
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.post(endpoint, json=payload, headers=headers) as response:
-                response.raise_for_status()
-                result = await response.json()
-                logger.debug(f"✅ Memory added successfully")
-                return result
-        except Exception as e:
-            logger.error(f"❌ Memory service error (add): {e}")
-            return {"error": str(e)}
-
-async def search_memory_fun(queries: List[str], user_id: str, thread_id: str, top_k: int = 8):
-    endpoint = f"{MEMO_BASE_URL}/search_memory"
-    payload = {
-        "query": queries,
-        "user_id": user_id,
-        "thread_id": thread_id,
-        "top_k": top_k
-    }
-    headers = {"X-Service-Auth": MEMO_SERVICE_TOKEN}
-
-    logger.debug(f"📞 Calling memory service: search_memory ({len(queries)} queries, top_k={top_k})")
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.post(endpoint, json=payload, headers=headers) as response:
-                response.raise_for_status()
-                result = await response.json()
-                result_count = len(result.get("results", []))
-                logger.debug(f"✅ Memory search returned {result_count} results")
-                return result
-        except Exception as e:
-            logger.error(f"❌ Memory service error (search): {e}")
-            return {"error": str(e), "results": []}
-
+# Duplicate memory functions removed - using definitions from lines 48-120
 
 async def call_search_accommodations(
     city: str,

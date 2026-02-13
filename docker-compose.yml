@@ -46,7 +46,7 @@ services:
           memory: 128M
 
   user-db:
-    image: postgres:15-alpine
+    image: ankane/pgvector:v0.5.1
     environment:
       POSTGRES_DB: travel
       POSTGRES_USER: ${POSTGRES_USER:-app}
@@ -92,7 +92,7 @@ services:
     environment:
       <<: *db_async_env
       REDIS_URL: redis://redis:6379/0
-      SERVICE_TOKEN: ${SERVICE_TOKEN:-internal-token}
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-internal}
       PLANNER_URL: http://travel-planner-service:8000
       MEMORY_SERVICE_URL: http://memory-service:8000
       MEMO_BASE_URL: http://memory-service:8000
@@ -242,31 +242,32 @@ services:
           cpus: '0.1'
           memory: 256M
 
-  # memory-service:
-  #   <<: *python-service
-  #   build: { context: ./memory-service }
-  #   env_file: 
-  #     - .env
-  #   environment:
-  #     REDIS_URL: redis://redis:6379/0
-  #     GOOGLE_API_KEY: ${GOOGLE_API_KEY}
-  #     GOOGLE_GEMINI_API_KEY: ${GOOGLE_GEMINI_API_KEY}
-  #   depends_on:
-  #     redis: { condition: service_healthy }
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 5
-  #     start_period: 15s
-  #   deploy:
-  #     resources:
-  #       limits:
-  #         cpus: '0.5'
-  #         memory: 1G
-  #       reservations:
-  #         cpus: '0.1'
-  #         memory: 256M
+  memory-service:
+    <<: *python-service
+    build: { context: ./memory-service }
+    env_file: 
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-internal}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      GOOGLE_GEMINI_API_KEY: ${GOOGLE_GEMINI_API_KEY}
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+        reservations:
+          cpus: '0.1'
+          memory: 256M
 
 networks: { app-net: {} }
 volumes: 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import asyncio
+import json
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Header
@@ -47,7 +48,7 @@ async def add_to_memory(req: AddMemoryRequest, x_service_auth: Optional[str] = H
 
     # store both user + assistant turns as separate memory rows (better retrieval)
     texts = [req.user_response, req.model_response]
-    vecs = embed_texts(texts)
+    vecs = await embed_texts(texts)  # Now async!
 
     rows = [
         ("user", req.user_response, vecs[0]),
@@ -67,7 +68,7 @@ async def add_to_memory(req: AddMemoryRequest, x_service_auth: Optional[str] = H
                     "role": role,
                     "content": content,
                     "emb": to_pgvector(emb),
-                    "meta": req.meta,
+                    "meta": json.dumps(req.meta),  # Convert dict to JSON string
                 },
             )
         await s.commit()
@@ -82,7 +83,7 @@ async def search_memory(req: SearchMemoryRequest, x_service_auth: Optional[str] 
         return {"results": []}
 
     # embed the queries and search with best one (or you can merge later)
-    qvec = embed_texts([" ".join(req.query)])[0]
+    qvec = (await embed_texts([" ".join(req.query)]))[0]  # Now async!
     qvec_str = to_pgvector(qvec)
 
     thread_filter = ""

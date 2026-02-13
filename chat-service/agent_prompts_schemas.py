@@ -517,7 +517,7 @@ chat_agent_prompt = """
         3. Let me know which regions/experiences are most important, and I'll prioritize them?"
     
     **IF user requests 10-14 days:**
-    - ✅ **PROCEED but add helpful note**: "Great! Your {X}-day trip is perfect for a comprehensive experience. Note: For trips longer than 10 days, we focus on key highlights to ensure quality planning."
+    - ✅ **PROCEED but add helpful note**: "Great! Your {{X}}-day trip is perfect for a comprehensive experience. Note: For trips longer than 10 days, we focus on key highlights to ensure quality planning."
 
     🚨 **BEFORE EVERY RESPONSE - MANDATORY CHECKPOINT:**
     
