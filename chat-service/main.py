@@ -239,7 +239,9 @@ except Exception:
         return {"results": []}
 
     async def add_to_memory_fun(model_response, user_response, user_id, thread_id, meta=None):
-        return {"status": "skipped"}
+        """Wrapper that calls the optimized version from utility_funcs"""
+        from utility_funcs import add_to_memory_fun as add_to_memory_impl
+        return await add_to_memory_impl(model_response, user_response, user_id, thread_id, meta)
 
 
 # -----------------------------
@@ -916,6 +918,11 @@ async def lifespan(app: FastAPI):
         if checkpointer is not None:
             await checkpointer.aclose()
             logger.info("✅ Database connections closed")
+        
+        # Close HTTP connection pool
+        from utility_funcs import close_http_session
+        await close_http_session()
+        logger.info("✅ HTTP connection pool closed")
     except Exception as e:
         logger.error(f"⚠️  Error during shutdown: {e}")
     logger.info("✅ Graceful shutdown complete")

@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import json
 import logging
+import asyncio
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +25,35 @@ load_dotenv(dotenv_path=_env_path)
 
 # Cache (Redis if configured, otherwise in-memory)
 _cache = Cache()
+
+# 🚀 OPTIMIZATION: Global HTTP session for connection pooling
+_http_session: Optional[aiohttp.ClientSession] = None
+
+async def get_http_session() -> aiohttp.ClientSession:
+    """Get or create a shared HTTP session for connection pooling."""
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        connector = aiohttp.TCPConnector(
+            limit=100,  # Max 100 concurrent connections
+            limit_per_host=30,  # Max 30 per service
+            ttl_dns_cache=300,  # Cache DNS for 5 minutes
+            enable_cleanup_closed=True
+        )
+        timeout = aiohttp.ClientTimeout(total=30, connect=5)
+        _http_session = aiohttp.ClientSession(
+            connector=connector,
+            timeout=timeout,
+            headers={"User-Agent": "TravelPlannerAgent/1.0"}
+        )
+        logger.info("✅ HTTP connection pool initialized")
+    return _http_session
+
+async def close_http_session():
+    """Close the shared HTTP session on shutdown."""
+    global _http_session
+    if _http_session and not _http_session.closed:
+        await _http_session.close()
+        logger.info("✅ HTTP connections closed")
 
 # Lazy client initialization to avoid import errors if key is missing
 _client_qry = None
@@ -57,20 +88,13 @@ async def add_to_memory_fun(
     meta: Optional[Dict[str, Any]] = None,
 ):
     """
-    Asynchronously calls the /add_to_memory endpoint to store a conversation turn.
-
-    Args:
-        model_response (str): The AI model's response.
-        user_response (str): The user's message.
-        thread_id (str): The unique conversation thread ID.
-
-    Returns:
-        Dict[str, Any]: A dictionary containing the API's response.
+    Store conversation turn in memory (fire-and-forget, non-blocking).
+    Returns immediately, memory storage happens in background.
+    
+    🚀 OPTIMIZATION: This function returns instantly without waiting for embeddings.
+    Memory storage completes in the background (typically 10-60 seconds).
     """
-
     endpoint = f"{MEMO_BASE_URL}/add_to_memory"
-    logger.info(f"🔵 add_to_memory_fun called - endpoint: {endpoint}")
-    logger.info(f"🔵 Payload: user_id={user_id}, thread_id={thread_id}")
     
     payload = {
         "model_response": model_response,
@@ -82,34 +106,43 @@ async def add_to_memory_fun(
     
     headers = {"X-Service-Auth": SERVICE_TOKEN}
 
-    timeout = aiohttp.ClientTimeout(total=60)  # Increased for CPU embeddings
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        try:
-            logger.info(f"🔵 Sending POST to {endpoint}")
-            async with session.post(endpoint, json=payload, headers=headers) as response:
-                response.raise_for_status()  # Raise an exception for bad status codes (4xx or 5xx)
+    try:
+        # 🚀 Fire-and-forget: Don't wait for response
+        asyncio.create_task(_background_memory_store(endpoint, payload, headers))
+        logger.info(f"💾 Memory storage queued (background task)")
+        # Return immediately
+        return {"status": "queued", "background_task": True}
+    except Exception as e:
+        logger.error(f"❌ Error queueing memory storage: {e}")
+        return {"error": str(e)}
+
+async def _background_memory_store(endpoint: str, payload: Dict, headers: Dict):
+    """Background task for memory storage (doesn't block main flow)."""
+    try:
+        session = await get_http_session()
+        async with session.post(
+            endpoint, 
+            json=payload, 
+            headers=headers, 
+            timeout=aiohttp.ClientTimeout(total=60)
+        ) as response:
+            if response.status == 200:
                 result = await response.json()
-                logger.info(f"✅ Memory service response: {result}")
-                return result
-        except aiohttp.ClientError as e:
-            logger.error(f"❌ Error calling {endpoint}: {e}")
-            return {"error": str(e)}
-        except Exception as e:
-            logger.error(f"❌ Unexpected error in add_to_memory_fun: {e}", exc_info=True)
-            return {"error": str(e)}
+                logger.info(f"✅ Memory stored in background: {result.get('status')}")
+            else:
+                logger.warning(f"⚠️ Memory storage returned {response.status}")
+    except asyncio.TimeoutError:
+        logger.error("❌ Background memory storage timed out (60s)")
+    except Exception as e:
+        logger.error(f"❌ Background memory storage failed: {e}", exc_info=True)
 
 async def search_memory_fun(queries, user_id, thread_id, top_k: int = 8):
     """
-    Asynchronously calls the /search_memory endpoint to retrieve relevant memories.
-
-    Args:
-        queries (List[str]): The search queries to look up in memory.
-        thread_id (str): The unique conversation thread ID.
-
-    Returns:
-        Dict[str, Any]: A dictionary containing the search results from the API.
+    Search memory with fast timeout (don't slow down responses).
+    
+    🚀 OPTIMIZATION: 3-second timeout with graceful degradation.
+    If memory search times out, continues without memories rather than failing.
     """
-    #print(" search_memory  [call]")
     endpoint = f"{MEMO_BASE_URL}/search_memory"
     payload = {
         "query": queries,
@@ -120,15 +153,28 @@ async def search_memory_fun(queries, user_id, thread_id, top_k: int = 8):
     
     headers = {"X-Service-Auth": SERVICE_TOKEN}
 
-    timeout = aiohttp.ClientTimeout(total=6)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        try:
-            async with session.post(endpoint, json=payload, headers=headers) as response:
-                response.raise_for_status()
-                return await response.json()
-        except aiohttp.ClientError as e:
-            logger.error(f"❌ Error calling {endpoint}: {e}")
-            return {"error": str(e)}
+    try:
+        session = await get_http_session()
+        # 🚀 OPTIMIZATION: Shorter timeout (3s) with connection pooling
+        async with session.post(
+            endpoint, 
+            json=payload, 
+            headers=headers, 
+            timeout=aiohttp.ClientTimeout(total=3)
+        ) as response:
+            if response.status == 200:
+                result = await response.json()
+                logger.debug(f"✅ Memory search returned {len(result.get('results', []))} results")
+                return result
+            else:
+                logger.warning(f"⚠️ Memory search returned {response.status}")
+                return {"results": [], "total": 0}
+    except asyncio.TimeoutError:
+        logger.warning("⚠️ Memory search timed out (3s) - continuing without memories")
+        return {"results": [], "total": 0}
+    except Exception as e:
+        logger.error(f"❌ Error searching memory: {e}")
+        return {"results": [], "total": 0}
 
 
 
@@ -342,6 +388,11 @@ def simplify_itinerary(itinerary_dict):
     return simplified_itinerary
 
 
+# Query deduplication helper - preserves order, removes duplicates
+@lru_cache(maxsize=100)
+def _deduplicate_queries(queries_tuple):
+    """Deduplicate queries while preserving order. Cached to avoid recomputation."""
+    return list(dict.fromkeys(queries_tuple))
 
 
 # Service URLs - use Docker service names for inter-service communication
@@ -369,12 +420,15 @@ async def call_suggest_experience(user_id, queries):
             Parsed JSON response from the `/suggest_experiences` microservice endpoint
 
     """
+    # Deduplicate queries to reduce API load
+    queries = _deduplicate_queries(tuple(queries)) if queries else []
     payload = {"user_id": user_id, "queries": queries}
 
-    async with aiohttp.ClientSession() as session:
-        async with session.post(f"{SIGHTSEEING_SERVICE_URL}/suggest_experiences", json=payload) as response:
-            response.raise_for_status()
-            return await response.json()
+    # Use connection pool for faster requests
+    session = await get_http_session()
+    async with session.post(f"{SIGHTSEEING_SERVICE_URL}/suggest_experiences", json=payload) as response:
+        response.raise_for_status()
+        return await response.json()
         
 async def call_plan_experience(user_id, user_preferences, considerations, add_experiences, remove_experiences_ids, add_countries, remove_countries_ids, add_regions, remove_regions_ids, add_cities, remove_cities_ids, include_accommodations=False, trip_context=None):
     """
@@ -473,44 +527,45 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
     logger.info(f"🚀 Calling /plan_experience with destination={destination}, dates={depart_date} to {return_date}, pax={pax}, budget={budget}")
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(f"{PLANNER_SERVICE_URL}/plan_experience", json=payload) as response:
-                response.raise_for_status()
-                result = await response.json()
-                
-                # Transform response to match expected format
-                # The endpoint returns: {"itinerary": [...], "errors": {}, "accommodations": {...}}
-                # We need to return: {"summarized_experience_response": "...", ...}
-                
-                itinerary_count = len(result.get('itinerary', []))
-                
-                # Calculate duration from dates
-                duration_days = 3  # default
-                if hasattr(trip_context, 'duration_days') and trip_context.duration_days:
-                    duration_days = trip_context.duration_days
-                elif trip_context.start_date and trip_context.end_date:
-                    try:
-                        # Ensure dates are date objects, not strings
-                        from datetime import date as date_type
-                        start = trip_context.start_date if isinstance(trip_context.start_date, date_type) else date_type.fromisoformat(str(trip_context.start_date))
-                        end = trip_context.end_date if isinstance(trip_context.end_date, date_type) else date_type.fromisoformat(str(trip_context.end_date))
-                        delta = end - start
-                        duration_days = delta.days + 1  # inclusive
-                    except (ValueError, TypeError, AttributeError) as e:
-                        logger.warning(f"Could not calculate duration from dates: {e}")
-                        duration_days = 3  # fallback
-                
-                summary = f"✅ Created a {duration_days}-day itinerary for {destination} with {itinerary_count} activities!"
-                
-                logger.info(f"📝 Plan summary: {summary}")
-                
-                return {
-                    "summarized_experience_response": summary,
-                    "itinerary": result.get('itinerary', []),
-                    "accommodation_summary": result.get('accommodation_summary'),
-                    "accommodations": result.get('accommodations'),
-                    "errors": result.get('errors', {})
-                }
+        # Use connection pool for faster requests
+        session = await get_http_session()
+        async with session.post(f"{PLANNER_SERVICE_URL}/plan_experience", json=payload) as response:
+            response.raise_for_status()
+            result = await response.json()
+            
+            # Transform response to match expected format
+            # The endpoint returns: {"itinerary": [...], "errors": {}, "accommodations": {...}}
+            # We need to return: {"summarized_experience_response": "...", ...}
+            
+            itinerary_count = len(result.get('itinerary', []))
+            
+            # Calculate duration from dates
+            duration_days = 3  # default
+            if hasattr(trip_context, 'duration_days') and trip_context.duration_days:
+                duration_days = trip_context.duration_days
+            elif trip_context.start_date and trip_context.end_date:
+                try:
+                    # Ensure dates are date objects, not strings
+                    from datetime import date as date_type
+                    start = trip_context.start_date if isinstance(trip_context.start_date, date_type) else date_type.fromisoformat(str(trip_context.start_date))
+                    end = trip_context.end_date if isinstance(trip_context.end_date, date_type) else date_type.fromisoformat(str(trip_context.end_date))
+                    delta = end - start
+                    duration_days = delta.days + 1  # inclusive
+                except (ValueError, TypeError, AttributeError) as e:
+                    logger.warning(f"Could not calculate duration from dates: {e}")
+                    duration_days = 3  # fallback
+            
+            summary = f"✅ Created a {duration_days}-day itinerary for {destination} with {itinerary_count} activities!"
+            
+            logger.info(f"📝 Plan summary: {summary}")
+            
+            return {
+                "summarized_experience_response": summary,
+                "itinerary": result.get('itinerary', []),
+                "accommodation_summary": result.get('accommodation_summary'),
+                "accommodations": result.get('accommodations'),
+                "errors": result.get('errors', {})
+            }
     except aiohttp.ClientResponseError as e:
         logger.error(f"❌ Planner service error: {e.status} - {e.message}")
         return {
@@ -591,22 +646,23 @@ async def call_search_accommodations(
     logger.info(f"🏨 Searching accommodations: {city} | price: {price_range} | stars: {stars_min}+ | limit: {limit}")
     
     try:
-        timeout = aiohttp.ClientTimeout(total=15)  # Longer timeout for API calls
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(endpoint, json=payload) as response:
-                if response.status == 200:
-                    result = await response.json()
-                    result_count = len(result.get("results", []))
-                    logger.info(f"✅ Found {result_count} accommodations in {city}")
-                    return result
-                else:
-                    error_text = await response.text()
-                    logger.error(f"❌ Accommodation service error ({response.status}): {error_text}")
-                    return {
-                        "error": f"HTTP {response.status}",
-                        "city": city,
-                        "results": [],
-                        "total_found": 0,
+        # Use connection pool for faster requests
+        session = await get_http_session()
+        timeout = aiohttp.ClientTimeout(total=10)  # 10s timeout per request
+        async with session.post(endpoint, json=payload, timeout=timeout) as response:
+            if response.status == 200:
+                result = await response.json()
+                result_count = len(result.get("results", []))
+                logger.info(f"✅ Found {result_count} accommodations in {city}")
+                return result
+            else:
+                error_text = await response.text()
+                logger.error(f"❌ Accommodation service error ({response.status}): {error_text}")
+                return {
+                    "error": f"HTTP {response.status}",
+                    "city": city,
+                    "results": [],
+                    "total_found": 0,
                         "message": error_text
                     }
     except aiohttp.ClientError as e:
