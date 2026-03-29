@@ -24,10 +24,14 @@ FIELD_MASK = (
     "places.displayName,"
     "places.location,"
     "places.rating,"
+    "places.userRatingCount,"
     "places.types,"
     "places.photos,"
     "nextPageToken"
 )
+
+# Minimum number of user reviews required to include a place
+MIN_USER_RATING_COUNT = 10
 
 RESULTS_PER_PAGE = 20  # Google returns up to ~20 per page typically
 
@@ -179,6 +183,19 @@ async def google_search(
         kw += [str(x) for x in diet]
     if isinstance(cuisine, list):
         kw += [str(x) for x in cuisine]
+    
+    # ✅ FIX: Include user interests & considerations in the search query
+    # This ensures the user's actual objectives (e.g. "festivals", "Esala Perahera") 
+    # are reflected in the sightseeing search, not just diet/cuisine preferences.
+    interests = prefs.get("interests")
+    if isinstance(interests, list):
+        kw += [str(x) for x in interests if x not in ("food", "dining")]
+    user_preferences = prefs.get("user_preferences")
+    if isinstance(user_preferences, list):
+        kw += [str(x) for x in user_preferences]
+    considerations = prefs.get("considerations")
+    if isinstance(considerations, list):
+        kw += [str(x) for x in considerations]
 
     query = ("tourist attractions in " + city + (" " + " ".join(kw) if kw else "")).strip()
 
@@ -449,6 +466,17 @@ def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseei
     """
     items: List[Item] = []
     for i, p in enumerate(results):
+        # ✅ FIX: Filter out places with fewer than MIN_USER_RATING_COUNT reviews
+        user_rating_count = p.get("userRatingCount", 0) or 0
+        if user_rating_count < MIN_USER_RATING_COUNT:
+            import logging
+            _logger = logging.getLogger("sightseeing-service")
+            disp_check = p.get("displayName") or {}
+            _logger.info(
+                f"Filtered out '{disp_check.get('text', 'Unknown')}' - only {user_rating_count} reviews (min: {MIN_USER_RATING_COUNT})"
+            )
+            continue
+
         pid = p.get("id")
         disp = p.get("displayName") or {}
         title = (disp.get("text") or "Sight").strip()

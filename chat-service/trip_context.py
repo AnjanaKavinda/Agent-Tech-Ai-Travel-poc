@@ -685,6 +685,9 @@ class ComprehensiveTripContext(BaseModel):
                     setattr(obj, field_path[1], value)
                 else:
                     # Top-level field
+                    # ✅ FIX: Deduplicate list fields (e.g. interests)
+                    if isinstance(value, list):
+                        value = list(dict.fromkeys(value))  # preserve order, remove dupes
                     setattr(self, field_path, value)
                 
                 updated.append(entity_key)

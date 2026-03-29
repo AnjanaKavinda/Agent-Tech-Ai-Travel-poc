@@ -211,7 +211,7 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
 
     headers = {
         "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
-        "X-Goog-FieldMask": "places.id,places.displayName,places.location,places.rating,places.types,places.photos,nextPageToken",  # ✅ Added photos
+        "X-Goog-FieldMask": "places.id,places.displayName,places.location,places.rating,places.userRatingCount,places.types,places.photos,nextPageToken",  # ✅ Added photos + userRatingCount
     }
 
     out_places: List[Dict[str, Any]] = []
@@ -264,7 +264,15 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
         return urls
 
     adapted = []
+    MIN_REVIEW_COUNT = 10  # ✅ Minimum reviews required
     for p in out_places[: max(limit, 25)]:  # fetch a little extra before ranking/dedupe
+        # ✅ FIX: Filter out places with fewer than MIN_REVIEW_COUNT reviews
+        user_rating_count = p.get("userRatingCount", 0) or 0
+        if user_rating_count < MIN_REVIEW_COUNT:
+            disp_skip = p.get("displayName") or {}
+            logger.info(f"Filtered out dining '{disp_skip.get('text', 'Unknown')}' - only {user_rating_count} reviews (min: {MIN_REVIEW_COUNT})")
+            continue
+
         disp = p.get("displayName") or {}
         loc = p.get("location") or {}
         photos = p.get("photos") or []

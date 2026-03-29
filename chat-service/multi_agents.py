@@ -86,7 +86,7 @@ from utility_funcs import add_to_memory_fun
 from utility_funcs import generate_follow_up_queries
 
 # 🎯 PHASE 1: Import context enrichment module
-from context_enrichment import detect_interests, detect_festival_month, enrich_message_with_context
+from context_enrichment import detect_festival_month, enrich_message_with_context
 
 # 🎯 PHASE 2: Import conversation highlights extraction
 from conversation_highlights import get_conversation_context
@@ -523,16 +523,10 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
         logger.warning(f"⚠️ Could not extract conversation highlights: {e}", exc_info=True)
     
     if trip_context:
-        # Step 1: Auto-detect interests from message
-        detected_interests = detect_interests(message, trip_context.interests)
-        if detected_interests:
-            trip_context.interests.extend(detected_interests)
-            
-            # Auto-add cultural interest when festival mentioned
-            festival_result = detect_festival_month(message)
-            if festival_result and 'culture' not in trip_context.interests:
-                trip_context.interests.extend(['culture', 'festivals'])
-                logger.info(f"✨ Auto-added: culture, festivals (festival detected)")
+        # NOTE: Interest detection removed - interests should ONLY come from:
+        # 1. Validated LLM entity extraction (main.py _extract_trip_entities with evidence check)
+        # 2. Explicit user answers to interest questions in conversational flow
+        # Auto-guessing interests from keywords led to incorrect personalization.
         
         # Step 2: Enrich message with interests context
         # Extract festival context from enhanced_message if it was added

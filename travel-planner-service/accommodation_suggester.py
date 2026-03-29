@@ -457,7 +457,7 @@ class AccommodationSuggester:
             f"Starting accommodation search: "
             f"{len(cities)} cities, {duration} days, "
             f"min_rating={min_rating:.1f}, "
-            f"budget_per_night=${budget_per_night:.2f if budget_per_night else 0:.2f}"
+            f"budget_per_night=${(budget_per_night if budget_per_night else 0):.2f}"
         )
         
         # Fetch suggestions for each city

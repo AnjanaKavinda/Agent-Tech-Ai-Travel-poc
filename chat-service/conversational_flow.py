@@ -85,30 +85,12 @@ class ConversationalFlowManager:
         if extracted_entities:
             updated_fields = self.context.update_from_entities(extracted_entities)
         
-        # Simple keyword detection as fallback - enhanced with more interests
-        message_lower = message.lower()
-        
-        # Interest detection with comprehensive keywords
-        interest_keywords = {
-            'relaxation': ['relax', 'peaceful', 'calm', 'tranquil', 'spa', 'wellness', 'zen'],
-            'adventure': ['adventure', 'hiking', 'trek', 'climb', 'outdoor', 'extreme', 'adrenaline'],
-            'culture': ['culture', 'history', 'museum', 'heritage', 'art', 'temple', 'monument', 'historical'],
-            'food': ['food', 'cuisine', 'restaurant', 'dining', 'culinary', 'eat', 'foodie', 'gastronomic'],
-            'nightlife': ['nightlife', 'bar', 'club', 'party', 'evening', 'night out'],
-            'nature': ['nature', 'wildlife', 'animals', 'forest', 'jungle', 'park', 'scenery', 'landscape'],
-            'photography': ['photo', 'photography', 'camera', 'picture', 'instagram', 'scenic'],
-            'shopping': ['shop', 'shopping', 'market', 'boutique', 'mall', 'souvenir'],
-            'beach': ['beach', 'ocean', 'sea', 'coast', 'swimming', 'snorkel', 'dive'],
-            'family': ['family', 'kids', 'children', 'kid-friendly'],
-            'sports': ['sport', 'fitness', 'gym', 'run', 'bike', 'cycle', 'yoga'],
-            'entertainment': ['entertainment', 'show', 'performance', 'theater', 'concert']
-        }
-        
-        for interest, keywords in interest_keywords.items():
-            if any(kw in message_lower for kw in keywords):
-                if interest not in self.context.interests:
-                    self.context.interests.append(interest)
-                    updated_fields.append('interests')
+        # ✅ FIX: Removed keyword-based interest auto-detection entirely.
+        # Interests should ONLY come from:
+        #   1. The LLM entity extraction (which has strict "explicit indicator" validation)
+        #   2. The user explicitly answering the "What interests you most?" question
+        # Keyword matching caused false positives (e.g., "eat" in "create" → "food",
+        # "art" in "depart" → "culture") and guessed interests the user never stated.
         
         # Recalculate completion
         completion = self.context.calculate_completion()

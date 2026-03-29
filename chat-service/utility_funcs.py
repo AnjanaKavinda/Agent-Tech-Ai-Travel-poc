@@ -39,7 +39,7 @@ async def get_http_session() -> aiohttp.ClientSession:
             ttl_dns_cache=300,  # Cache DNS for 5 minutes
             enable_cleanup_closed=True
         )
-        timeout = aiohttp.ClientTimeout(total=30, connect=5)
+        timeout = aiohttp.ClientTimeout(total=120, connect=10)
         _http_session = aiohttp.ClientSession(
             connector=connector,
             timeout=timeout,

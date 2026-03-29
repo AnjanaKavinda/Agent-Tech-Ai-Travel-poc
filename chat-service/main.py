@@ -444,8 +444,8 @@ async def _extract_trip_entities(message: str, conversation_history: Optional[Li
     - Uses circuit breaker to prevent quota exhaustion cascades
     """
     # Try cache first (reduces API calls by ~30%)
-    # Version 2: Added strict interest validation (only explicit statements)
-    cache_key = make_cache_key("entity_extraction_v2", {"msg": message[:200]})  # First 200 chars
+    # Version 3: Added evidence-based interest validation (only interests with message evidence)
+    cache_key = make_cache_key("entity_extraction_v3", {"msg": message[:200]})  # First 200 chars
     cached = cache.get_json(cache_key)
     if cached is not None:
         logger.debug(f"✅ Entity extraction cache hit (saved 1 API call)")
@@ -807,8 +807,10 @@ Return ONLY the JSON object, no explanation."""
                     explicit_indicators = [
                         "interested in", "interest in", "i love", "i like", "i enjoy",
                         "we love", "we like", "we enjoy", "i want to", "we want to",
-                        "looking for", "prefer", "passionate about", "into",
-                        "my interest", "our interest", "my passion", "our passion"
+                        "would love to", "i'd love to", "we'd love to",
+                        "looking for", "prefer", "passionate about",
+                        "my interest", "our interest", "my passion", "our passion",
+                        "attend", "experience", "explore",
                     ]
                     
                     # Check if message is asking a question (indicating exploration, not commitment)
@@ -830,7 +832,51 @@ Return ONLY the JSON object, no explanation."""
                         logger.info(f"🔍 Checked for indicators: {explicit_indicators}")
                         continue  # Skip adding interests
                     
-                    logger.info(f"✅ Interests validated: {val} (explicit indicators found)")
+                    # ✅ FIX: Even when explicit interest is detected, only accept interests
+                    # that are directly mentioned or strongly implied in the message.
+                    # Prevents LLM from hallucinating extra interests (e.g., user says
+                    # "I would love to attend the Esala Perahera" → LLM shouldn't add "food", "culture")
+                    import re
+                    interest_evidence = {
+                        'nature': ['nature', 'wildlife', 'animals', 'forest', 'jungle', 'scenery', 'landscape', 'park', 'safari', 'bird'],
+                        'culture': ['culture', 'cultural', 'history', 'historical', 'museum', 'heritage', 'art', 'temple', 'monument', 'tradition'],
+                        'relaxation': ['relax', 'peaceful', 'calm', 'tranquil', 'spa', 'wellness', 'zen', 'rest', 'unwind'],
+                        'adventure': ['adventure', 'hiking', 'trek', 'climb', 'outdoor', 'extreme', 'adrenaline', 'explore', 'expedition'],
+                        'food': ['food', 'cuisine', 'restaurant', 'dining', 'culinary', 'eating', 'foodie', 'gastronomic', 'cook', 'dish', 'meal'],
+                        'photography': ['photography', 'photo', 'camera', 'instagram', 'scenic', 'picture'],
+                        'nightlife': ['nightlife', 'bar', 'club', 'party', 'night life', 'nightclub'],
+                        'shopping': ['shopping', 'market', 'boutique', 'mall', 'souvenir', 'shop'],
+                        'beach': ['beach', 'ocean', 'coast', 'swimming', 'snorkel', 'diving', 'sea'],
+                        'family': ['family', 'kids', 'children', 'kid-friendly'],
+                        'sports': ['sport', 'fitness', 'gym', 'cycling', 'yoga', 'athletics'],
+                        'entertainment': ['entertainment', 'show', 'performance', 'theater', 'concert'],
+                        'festivals': ['festival', 'perahera', 'celebration', 'carnival', 'parade', 'ceremony'],
+                        'wellness': ['wellness', 'ayurveda', 'yoga', 'meditation', 'spa', 'retreat', 'healing'],
+                        'history': ['history', 'historical', 'ancient', 'ruins', 'heritage', 'monument'],
+                        'wildlife': ['wildlife', 'safari', 'animals', 'bird', 'whale', 'elephant'],
+                        'scenic': ['scenic', 'viewpoint', 'panoramic', 'vista', 'sunrise', 'sunset'],
+                    }
+                    validated_interests = []
+                    for interest_item in val:
+                        interest_key = interest_item.lower().strip()
+                        evidence_words = interest_evidence.get(interest_key, [interest_key])
+                        # Check if any evidence word appears in the message (word-boundary)
+                        has_evidence = any(
+                            re.search(r'\b' + re.escape(ew) + r'\b', message_lower)
+                            for ew in evidence_words
+                        )
+                        if has_evidence:
+                            validated_interests.append(interest_item)
+                            logger.info(f"  ✅ Interest '{interest_item}' validated - evidence found in message")
+                        else:
+                            logger.warning(f"  ❌ Interest '{interest_item}' rejected - no evidence in message: '{message[:100]}'")
+                    
+                    if validated_interests:
+                        val = validated_interests
+                        logger.info(f"✅ Interests after validation: {val}")
+                    else:
+                        logger.warning(f"⚠️ All LLM-extracted interests rejected after evidence check")
+                        continue  # Skip adding interests
                 
                 cleaned[list_field] = val
         

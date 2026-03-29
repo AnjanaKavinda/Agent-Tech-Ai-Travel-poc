@@ -911,17 +911,20 @@ async def plan_experience(
             logger.info("🏨 Fetching accommodation suggestions for single-city itinerary...")
             try:
                 # Convert itinerary items to dict format for suggester
-                itinerary_dicts = [
-                    {
-                        'day': item.day,
-                        'date': req.depart_date.isoformat() if item.day == 1 else 
-                                (req.depart_date + timedelta(days=item.day-1)).isoformat(),
-                        'city': city,
-                        'location': item.location,
-                        'title': item.title
-                    }
-                    for item in itinerary_items
-                ]
+                # ✅ FIX: Deduplicate by day number - send one entry per day, not per activity
+                seen_days = set()
+                itinerary_dicts = []
+                for item in itinerary_items:
+                    if item.day not in seen_days:
+                        seen_days.add(item.day)
+                        itinerary_dicts.append({
+                            'day': item.day,
+                            'date': req.depart_date.isoformat() if item.day == 1 else 
+                                    (req.depart_date + timedelta(days=item.day-1)).isoformat(),
+                            'city': city,
+                            'location': item.location,
+                            'title': item.title
+                        })
                 
                 # Get trip context or build minimal one
                 trip_ctx = req.trip_context or {
@@ -930,6 +933,9 @@ async def plan_experience(
                     'travelers': {'adults': req.pax, 'children': 0},
                     'accommodation_preference': req.prefs.get('accommodation', {})
                 }
+                # ✅ FIX: Always ensure duration_days is present and correct
+                if not trip_ctx.get('duration_days'):
+                    trip_ctx['duration_days'] = (req.return_date - req.depart_date).days + 1
                 
                 # Call accommodation suggester
                 accommodation_result = await accommodation_suggester.suggest_accommodations_for_itinerary(
@@ -1094,16 +1100,19 @@ async def plan_experience(
         logger.info("🏨 Fetching accommodation suggestions for multi-city itinerary...")
         try:
             # Convert itinerary items to dict format for suggester
-            itinerary_dicts = [
-                {
-                    'day': item.day,
-                    'date': (req.depart_date + timedelta(days=item.day-1)).isoformat(),
-                    'city': item.location.split(',')[0].strip() if ',' in item.location else item.location,
-                    'location': item.location,
-                    'title': item.title
-                }
-                for item in all_items
-            ]
+            # ✅ FIX: Deduplicate by day number - send one entry per day, not per activity
+            seen_days = set()
+            itinerary_dicts = []
+            for item in all_items:
+                if item.day not in seen_days:
+                    seen_days.add(item.day)
+                    itinerary_dicts.append({
+                        'day': item.day,
+                        'date': (req.depart_date + timedelta(days=item.day-1)).isoformat(),
+                        'city': item.location.split(',')[0].strip() if ',' in item.location else item.location,
+                        'location': item.location,
+                        'title': item.title
+                    })
             
             # Get trip context or build minimal one
             trip_ctx = req.trip_context or {
@@ -1112,6 +1121,9 @@ async def plan_experience(
                 'travelers': {'adults': req.pax, 'children': 0},
                 'accommodation_preference': req.prefs.get('accommodation', {})
             }
+            # ✅ FIX: Always ensure duration_days is present and correct
+            if not trip_ctx.get('duration_days'):
+                trip_ctx['duration_days'] = (req.return_date - req.depart_date).days + 1
             
             # Call accommodation suggester
             accommodation_result = await accommodation_suggester.suggest_accommodations_for_itinerary(

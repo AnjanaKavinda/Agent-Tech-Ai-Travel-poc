@@ -527,7 +527,7 @@ async def search(req: SearchRequest) -> SearchResponse:
         # ✅ NEW: Validate and filter results for accuracy
         if raw:
             # Get city coordinates for proximity validation
-            city_coords = await resolve_text_to_coords(city, GOOGLE_MAPS_API_KEY)
+            city_coords = await resolve_text_to_coords(city, GOOGLE_MAPS_API_KEY, REQUEST_TIMEOUT)
             expected_coords = None
             if city_coords:
                 expected_coords = {"lat": city_coords[0], "lng": city_coords[1]}
@@ -635,7 +635,7 @@ async def _search_single_city(
         # ✅ NEW: Validate and filter results for accuracy
         if raw:
             # Get city coordinates for proximity validation
-            city_coords = await resolve_text_to_coords(city, GOOGLE_MAPS_API_KEY)
+            city_coords = await resolve_text_to_coords(city, GOOGLE_MAPS_API_KEY, REQUEST_TIMEOUT)
             expected_coords = None
             if city_coords:
                 expected_coords = {"lat": city_coords[0], "lng": city_coords[1]}
