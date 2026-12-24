@@ -407,7 +407,10 @@ curl -X POST http://localhost:8080/chat/message `
 
 1. **First Message**: Set `"thread_id": "None"`
 2. **Follow-up Messages**: Use `thread_id` from previous response
-3. **Same User**: Keep `user_id` consistent across conversation
+3. **Guests**: Without a sign-in token, each `thread_id` is a separate guest user. Send it back to continue, and treat it as private, because anyone who has it can continue that conversation.
+4. **Signed-in users**: Send `Authorization: Bearer <JWT>`. The user is the token's verified `sub` claim. The chat service needs `JWT_SECRET` set, and rejects tokens it can't verify with a 401.
+
+The chat service ignores a `user_id` in the request body.
 
 **Example Flow**:
 ```json

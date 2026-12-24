@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import datetime as _dt
 import os
-import uuid
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional, List
@@ -16,6 +15,13 @@ from pydantic import BaseModel
 
 from request_budget import budget_from_env
 from cache_layer import Cache, make_cache_key
+from identity import (
+    conversation_key,
+    guest_user_id,
+    new_thread_id,
+    requested_thread_id,
+    verified_user_id,
+)
 from tracing import disable_langsmith_if_unconfigured
 from circuit_breaker import get_circuit_breaker, CircuitBreakerError, is_quota_error
 
@@ -83,7 +89,8 @@ except Exception:
 # -----------------------------
 class ChatInput(BaseModel):
     message: str
-    thread_id: Optional[str] = None  # optional, we’ll generate if missing
+    # Omit (or send "None") to start; send back the returned value to continue.
+    thread_id: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -385,9 +392,20 @@ def _ensure_user_session(user_id: str) -> None:
         }
 
 
-def _user_from_auth(authorization: Optional[str]) -> str:
-    # swap to real auth mapping later
-    return "demo_user" if not authorization else "user_001"
+def _resolve_conversation(
+    authorization: Optional[str], raw_thread_id: Optional[str]
+) -> tuple[str, str]:
+    """Return (user_id, thread_id) for a request, generating a thread ID if needed."""
+    thread_id, wants_new = requested_thread_id(raw_thread_id)
+    user_id = verified_user_id(authorization)
+    if user_id is None:
+        thread_id = thread_id or new_thread_id()
+        return guest_user_id(thread_id), thread_id
+
+    if thread_id is None and not wants_new:
+        # Signed-in callers who send no thread ID continue their current thread.
+        thread_id = session_states.get(user_id, {}).get("current_thread_id")
+    return user_id, thread_id or new_thread_id()
 
 
 def _merge_structured_fields(
@@ -445,7 +463,11 @@ async def _extract_trip_entities(message: str, conversation_history: Optional[Li
     """
     # Try cache first (reduces API calls by ~30%)
     # Version 3: Added evidence-based interest validation (only interests with message evidence)
-    cache_key = make_cache_key("entity_extraction_v3", {"msg": message[:200]})  # First 200 chars
+    # Version 4: Key on the full message and history, because the result depends on both.
+    # Keyed on the message alone, "go with your primary" returned another user's trip dates.
+    cache_key = make_cache_key(
+        "entity_extraction_v4", {"msg": message, "history": conversation_history or []}
+    )
     cached = cache.get_json(cache_key)
     if cached is not None:
         logger.debug(f"✅ Entity extraction cache hit (saved 1 API call)")
@@ -989,7 +1011,8 @@ async def message(
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     request: Request = None,
 ):
-    user_id = _user_from_auth(authorization)
+    user_id, thread_id = _resolve_conversation(authorization, payload.thread_id)
+    conversation_id = conversation_key(user_id, thread_id)
     budget = budget_from_env()
     
     logger.info("=" * 60)
@@ -1002,13 +1025,8 @@ async def message(
     _touch(user_id)
     _ensure_user_session(user_id)
 
-    # ---- Thread handling: generate if missing
-    incoming_thread_id = (payload.thread_id or "").strip()
+    # ---- Thread handling
     current_thread = session_states[user_id]["current_thread_id"]
-    thread_id = incoming_thread_id or current_thread or str(uuid.uuid4())
-    
-    if not incoming_thread_id and not current_thread:
-        logger.info(f"🆕 Generated new thread ID: {thread_id}")
 
     # If switching threads, flush previous in-memory history to your persistence hook (optional)
     if current_thread and thread_id != current_thread:
@@ -1143,10 +1161,10 @@ async def message(
         logger.debug("💾 Persisting user message to database")
         try:
             async with get_session() as s:
-                await upsert_conversation(s, thread_id, user_id)
+                await upsert_conversation(s, conversation_id, user_id)
                 await insert_message(
                     s,
-                    thread_id,
+                    conversation_id,
                     "user",
                     payload.message,
                     {"idempotency_key": idempotency_key or "", "source": "api"},
@@ -1164,11 +1182,11 @@ async def message(
         try:
             mem_cache_key = make_cache_key(
                 "memory_search",
-                {"user_id": user_id, "thread_id": thread_id, "q": payload.message, "top_k": MEMORY_TOP_K},
+                {"user_id": user_id, "thread_id": conversation_id, "q": payload.message, "top_k": MEMORY_TOP_K},
             )
             mem = cache.get_json(mem_cache_key)
             if mem is None:
-                mem = await search_memory_fun([payload.message], user_id, thread_id, top_k=MEMORY_TOP_K)
+                mem = await search_memory_fun([payload.message], user_id, conversation_id, top_k=MEMORY_TOP_K)
                 cache.set_json(mem_cache_key, mem, ttl_seconds=180)
             memory_results = (mem or {}).get("results", []) or []
             memory_context_text = _format_memory_context(memory_results)
@@ -1231,7 +1249,7 @@ async def message(
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         plan_cache_key = make_cache_key(
             "planner_plan_experience",
-            {"user_id": user_id, "thread_id": thread_id, "payload": planner_payload},
+            {"user_id": user_id, "thread_id": conversation_id, "payload": planner_payload},
         )
         cached_plan = cache.get_json(plan_cache_key)
         if cached_plan is not None:
@@ -1247,7 +1265,7 @@ async def message(
     logger.info("🤖 Invoking multi-agent system...")
     updated_state = {
         "user_id": user_id,
-        "current_thread_id": thread_id,
+        "current_thread_id": conversation_id,
         "user_config": session_states[user_id]["user_config"],
         "history": session_states[user_id]["conversation_thread_history"],
         "trip_context": session_states[user_id]["trip_context"],  # Include trip context for continuity
@@ -1461,10 +1479,10 @@ async def message(
         try:
             logger.debug(f"💾 Persisting assistant message to database...")
             async with get_session() as s:
-                await upsert_conversation(s, thread_id, user_id)
+                await upsert_conversation(s, conversation_id, user_id)
                 await insert_message(
                     s,
-                    thread_id,
+                    conversation_id,
                     "assistant",
                     text,
                     {
@@ -1488,7 +1506,7 @@ async def message(
                     model_response=text,
                     user_response=payload.message,
                     user_id=user_id,
-                    thread_id=thread_id,
+                    thread_id=conversation_id,
                     meta={"source": "chat-service", "idempotency_key": idempotency_key or ""},
                 )
                 logger.info(f"✅ Memory stored successfully")
@@ -1591,7 +1609,7 @@ async def message(
     plan_data = agent_result.get("plan")
     if not plan_data:
         # Check if plan was created by a tool and stored in global storage
-        stored_plan = get_and_clear_plan_data(thread_id, user_id)
+        stored_plan = get_and_clear_plan_data(conversation_id, user_id)
         if stored_plan:
             plan_data = stored_plan
             logger.info(f"📦 Retrieved plan from tool storage: {len(stored_plan.get('itinerary', []))} activities")
@@ -1647,7 +1665,8 @@ async def message_stream(
     import json
     from multi_agents import app as agent_app
     
-    user_id = _user_from_auth(authorization)
+    user_id, thread_id = _resolve_conversation(authorization, payload.thread_id)
+    conversation_id = conversation_key(user_id, thread_id)
     
     logger.info("=" * 60)
     logger.info(f"📡 New Streaming Request")
@@ -1657,14 +1676,6 @@ async def message_stream(
     _gc_sessions()
     _touch(user_id)
     _ensure_user_session(user_id)
-
-    # Thread handling
-    incoming_thread_id = (payload.thread_id or "").strip()
-    current_thread = session_states[user_id]["current_thread_id"]
-    thread_id = incoming_thread_id or current_thread or str(uuid.uuid4())
-    
-    if not incoming_thread_id and not current_thread:
-        logger.info(f"🆕 Generated new thread ID: {thread_id}")
 
     session_states[user_id]["current_thread_id"] = thread_id
     
@@ -1678,7 +1689,7 @@ async def message_stream(
             config = {
                 "configurable": {
                     "user_id": user_id,
-                    "thread_id": thread_id,
+                    "thread_id": conversation_id,
                     "user_config": session_states[user_id]["user_config"],
                     "history": session_states[user_id]["conversation_thread_history"],
                 }

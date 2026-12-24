@@ -103,7 +103,6 @@ def send_message(message: str, step: int) -> StepResult:
     payload = {"message": message, "thread_id": THREAD_ID}
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {USER_ID}",
     }
 
     logger.info(f"{C.B}--- Step {step} ---> {message}{C.RST}")
