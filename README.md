@@ -412,6 +412,8 @@ curl -X POST http://localhost:8080/chat/message `
 
 The chat service ignores a `user_id` in the request body.
 
+Photo links point to `/sightseeing/photos/` on the gateway, which keeps the Google key private. When the app is not on `localhost:8080`, set `PHOTO_BASE_URL` in the root `.env` to its public address, such as `https://example.com/sightseeing/photos`.
+
 **Example Flow**:
 ```json
 // Request 1 (New conversation)

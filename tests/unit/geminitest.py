@@ -29,7 +29,7 @@ async def test_gemini_2x():
         print("❌ Missing GOOGLE_API_KEY, GOOGLE_GENAI_API_KEY or GOOGLE_GEMINI_API_KEY environment variable.")
         return
 
-    model_name = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+    model_name = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
     prompt_content = "Explain how AI works in a few words"
 
     try:

@@ -480,7 +480,7 @@ async def _extract_trip_entities(message: str, conversation_history: Optional[Li
         return {}
     
     try:
-        from multi_agents import model_chat
+        from multi_agents import message_text, model_chat
     except:
         # If model_chat is not available, skip extraction
         logger.warning("model_chat not available, skipping entity extraction")
@@ -733,7 +733,7 @@ Return ONLY the JSON object, no explanation."""
 
     try:
         response = await model_chat.ainvoke(extraction_prompt)
-        content = response.content if hasattr(response, 'content') else str(response)
+        content = message_text(response)
         
         # Extract JSON from markdown code blocks
         if "```json" in content:
@@ -948,8 +948,7 @@ async def lifespan(app: FastAPI):
     try:
         from multi_agents import get_checkpointer
         checkpointer = await get_checkpointer()
-        logger.info("✅ PostgreSQL checkpointer initialized")
-        logger.info("   → Conversations will persist across restarts")
+        logger.info(f"✅ Conversation storage ready: {type(checkpointer).__name__}")
     except Exception as e:
         logger.error(f"❌ Failed to initialize checkpointer: {e}")
         logger.warning("⚠️  Falling back to in-memory storage (data will be lost on restart)")
@@ -982,10 +981,9 @@ async def lifespan(app: FastAPI):
     # Graceful shutdown
     logger.info("🛑 Chat Service Shutting Down")
     try:
-        from multi_agents import checkpointer
-        if checkpointer is not None:
-            await checkpointer.aclose()
-            logger.info("✅ Database connections closed")
+        from multi_agents import close_checkpointer
+        await close_checkpointer()
+        logger.info("✅ Database connections closed")
         
         # Close HTTP connection pool
         from utility_funcs import close_http_session
@@ -1663,7 +1661,7 @@ async def message_stream(
         data: {"type": "end", "suggestions": [...]}
     """
     import json
-    from multi_agents import app as agent_app
+    from multi_agents import app as agent_app, message_text
     
     user_id, thread_id = _resolve_conversation(authorization, payload.thread_id)
     conversation_id = conversation_key(user_id, thread_id)
@@ -1704,7 +1702,7 @@ async def message_stream(
                 if "chat_agent" in chunk:
                     messages = chunk["chat_agent"].get("messages", [])
                     if messages:
-                        content = messages[-1].content
+                        content = message_text(messages[-1])
                         if content and content != full_response:
                             # Send only the new part
                             new_content = content[len(full_response):]

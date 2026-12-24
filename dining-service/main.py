@@ -24,6 +24,8 @@ ROOT_PATH = os.getenv("ROOT_PATH", "/dining")
 APP_PORT = int(os.getenv("APP_PORT", "8003"))
 
 GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY", "")
+# Public address of the sightseeing-service photo endpoint
+PHOTO_BASE_URL = os.getenv("PHOTO_BASE_URL", "http://localhost:8080/sightseeing/photos").rstrip("/")
 GOOGLE_PLACES_SEARCH_URL = os.getenv("GOOGLE_PLACES_SEARCH_URL", "https://places.googleapis.com/v1/places:searchText")
 GOOGLE_PLACES_DETAILS_URL = os.getenv("GOOGLE_PLACES_DETAILS_URL", "https://places.googleapis.com/v1/places")
 PLACES_LANGUAGE = os.getenv("PLACES_LANGUAGE", "en")
@@ -244,8 +246,8 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
 
     # ✅ Helper function to build photo URLs
     def build_photo_urls(photos: List[Dict[str, Any]], max_photos: int = 3) -> List[str]:
-        """Build photo URLs from Google Places API v1 photo objects."""
-        if not photos or not GOOGLE_PLACES_API_KEY:
+        """Build links to the sightseeing-service photo endpoint, which keeps the API key private."""
+        if not photos:
             return []
         
         urls = []
@@ -257,9 +259,7 @@ async def _text_search_city(client: httpx.AsyncClient, city: str, keyword: Optio
             if not photo_name:
                 continue
             
-            # Build media URL with reasonable size constraints
-            url = f"https://places.googleapis.com/v1/{photo_name}/media?maxHeightPx=800&maxWidthPx=800&key={GOOGLE_PLACES_API_KEY}"
-            urls.append(url)
+            urls.append(f"{PHOTO_BASE_URL}/{photo_name}")
         
         return urls
 

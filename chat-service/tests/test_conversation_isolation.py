@@ -15,6 +15,7 @@ os.environ["REDIS_URL"] = ""
 os.environ["ENABLE_MEMORY"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
 
 import main  # noqa: E402
 
@@ -147,7 +148,7 @@ def test_streaming_keeps_conversations_apart(client, monkeypatch):
     async def no_followups(*args, **kwargs):
         return []
 
-    monkeypatch.setitem(sys.modules, "multi_agents", SimpleNamespace(app=FakeAgent()))
+    monkeypatch.setitem(sys.modules, "multi_agents", SimpleNamespace(app=FakeAgent(), message_text=lambda m: m.content))
     monkeypatch.setattr("utility_funcs.generate_follow_up_queries", no_followups)
 
     returned = []
@@ -166,7 +167,7 @@ async def test_extraction_cache_depends_on_history(monkeypatch):
 
     class FakeModel:
         async def ainvoke(self, _prompt):
-            return SimpleNamespace(content=next(replies))
+            return AIMessage(content=[{"type": "text", "text": next(replies)}])
 
     monkeypatch.setattr("multi_agents.model_chat", FakeModel())
     monkeypatch.setattr(main, "cache", main.Cache())

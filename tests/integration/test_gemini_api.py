@@ -31,10 +31,7 @@ def _load_env() -> None:
     [
         [
             # Model IDs vary by API/version/account.
-            "gemini-2.0-flash",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-latest",
-            "gemini-2.0-flash-latest",
+            "gemini-3.6-flash",
         ]
     ],
 )

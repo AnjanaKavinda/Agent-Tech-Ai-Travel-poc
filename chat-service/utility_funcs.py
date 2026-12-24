@@ -254,7 +254,7 @@ async def generate_follow_up_queries(user_messge, last_reply, user_profile, trip
         return cached
 
     # Get model name from environment variable
-    query_model_name = os.getenv("QUERY_MODEL_NAME", "gemini-2.0-flash")
+    query_model_name = os.getenv("QUERY_MODEL_NAME", "gemini-3.6-flash")
     
     try:
         client = get_query_client()
@@ -481,8 +481,13 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
             "summarized_experience_response": "Unable to create plan - no travel dates specified"
         }
     
-    depart_date = trip_context.start_date
-    return_date = trip_context.end_date if (hasattr(trip_context, 'end_date') and trip_context.end_date) else trip_context.start_date
+    depart_date, return_date = trip_context.planned_dates()
+    if not depart_date or not return_date or return_date < depart_date:
+        logger.error("❌ call_plan_experience: No trip length found")
+        return {
+            "error": "missing_duration",
+            "summarized_experience_response": "Unable to create plan - please tell me how many days the trip is, or its end date"
+        }
     
     # Extract travelers count
     pax = 1  # default
@@ -515,8 +520,8 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
     payload = {
         "user_id": user_id,
         "destination": destination,
-        "depart_date": depart_date.isoformat() if hasattr(depart_date, 'isoformat') else str(depart_date),
-        "return_date": return_date.isoformat() if hasattr(return_date, 'isoformat') else str(return_date),
+        "depart_date": depart_date.isoformat(),
+        "return_date": return_date.isoformat(),
         "pax": pax,
         "budget": budget,
         "prefs": prefs,
@@ -539,22 +544,8 @@ async def call_plan_experience(user_id, user_preferences, considerations, add_ex
             
             itinerary_count = len(result.get('itinerary', []))
             
-            # Calculate duration from dates
-            duration_days = 3  # default
-            if hasattr(trip_context, 'duration_days') and trip_context.duration_days:
-                duration_days = trip_context.duration_days
-            elif trip_context.start_date and trip_context.end_date:
-                try:
-                    # Ensure dates are date objects, not strings
-                    from datetime import date as date_type
-                    start = trip_context.start_date if isinstance(trip_context.start_date, date_type) else date_type.fromisoformat(str(trip_context.start_date))
-                    end = trip_context.end_date if isinstance(trip_context.end_date, date_type) else date_type.fromisoformat(str(trip_context.end_date))
-                    delta = end - start
-                    duration_days = delta.days + 1  # inclusive
-                except (ValueError, TypeError, AttributeError) as e:
-                    logger.warning(f"Could not calculate duration from dates: {e}")
-                    duration_days = 3  # fallback
-            
+            duration_days = (return_date - depart_date).days + 1
+
             summary = f"✅ Created a {duration_days}-day itinerary for {destination} with {itinerary_count} activities!"
             
             logger.info(f"📝 Plan summary: {summary}")

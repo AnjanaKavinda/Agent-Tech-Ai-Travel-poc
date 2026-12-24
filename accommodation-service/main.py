@@ -18,6 +18,8 @@ app = FastAPI(title="accommodation-service", version="1.0.0", root_path="/accomm
 
 # Environment variables
 GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
+# Public address of the sightseeing-service photo endpoint
+PHOTO_BASE_URL = os.getenv("PHOTO_BASE_URL", "http://localhost:8080/sightseeing/photos").rstrip("/")
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECS", "15"))
 CACHE_TTL = int(os.getenv("CACHE_TTL_SEC", "300"))
 
@@ -72,9 +74,9 @@ class AccommodationResponse(BaseModel):
 
 
 # Helper functions
-def build_photo_urls(photos: List[Dict[str, Any]], api_key: str, max_photos: int = 3) -> List[str]:
-    """Build photo URLs from Google Places API v1 photo objects"""
-    if not photos or not api_key:
+def build_photo_urls(photos: List[Dict[str, Any]], max_photos: int = 3) -> List[str]:
+    """Build links to the sightseeing-service photo endpoint, which keeps the API key private"""
+    if not photos:
         return []
     
     urls = []
@@ -82,8 +84,7 @@ def build_photo_urls(photos: List[Dict[str, Any]], api_key: str, max_photos: int
         photo_name = photo.get("name")
         if not photo_name:
             continue
-        url = f"https://places.googleapis.com/v1/{photo_name}/media?maxHeightPx=800&maxWidthPx=800&key={api_key}"
-        urls.append(url)
+        urls.append(f"{PHOTO_BASE_URL}/{photo_name}")
     
     return urls
 
@@ -156,7 +157,7 @@ def normalize_accommodation(place: Dict[str, Any], api_key: str) -> Accommodatio
     
     # Extract photos
     photos = place.get("photos", [])
-    images = build_photo_urls(photos, api_key, max_photos=3)
+    images = build_photo_urls(photos, max_photos=3)
     
     # Extract rating
     rating = place.get("rating")

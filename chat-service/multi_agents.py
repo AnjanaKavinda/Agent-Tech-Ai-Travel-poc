@@ -6,11 +6,12 @@ import logging
 from typing import Optional, Any, Annotated
 from typing_extensions import TypedDict
 
-from langchain_core.messages import AIMessage, RemoveMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.runnables import RunnableLambda
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from langgraph.graph import StateGraph, START, END
-from langgraph.graph.message import add_messages
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.prebuilt import create_react_agent
 from langgraph.errors import GraphRecursionError, GraphInterrupt
 
@@ -20,13 +21,16 @@ logger = logging.getLogger("chat-service.agents")
 # Try to import PostgreSQL checkpointer (optional dependency)
 try:
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from psycopg.rows import dict_row
+    from psycopg_pool import AsyncConnectionPool
     POSTGRES_AVAILABLE = True
     logger.info("✅ PostgreSQL checkpointer package available")
 except ImportError:
     logger.warning("⚠️  langgraph.checkpoint.postgres not available. Install with: pip install langgraph-checkpoint-postgres")
     logger.warning("⚠️  Falling back to MemorySaver (conversations will not persist across restarts)")
-    from langgraph.checkpoint.memory import MemorySaver
     POSTGRES_AVAILABLE = False
+
+from langgraph.checkpoint.memory import MemorySaver
 
 from langmem.short_term import RunningSummary, summarize_messages
 
@@ -50,6 +54,38 @@ POSTGRES_URI = os.getenv(
 
 # Initialize checkpointer (PostgreSQL or Memory)
 checkpointer = None  # Will be initialized async in main.py startup
+_checkpoint_pool = None  # Stays open while the app runs; closed by close_checkpointer()
+
+
+async def _open_postgres_checkpointer():
+    global _checkpoint_pool
+    pool = AsyncConnectionPool(
+        POSTGRES_URI,
+        min_size=1,
+        max_size=int(os.getenv("CHAT_DB_POOL_SIZE", "10")),
+        open=False,
+        check=AsyncConnectionPool.check_connection,  # replace connections the server dropped
+        # Settings AsyncPostgresSaver requires on its connections
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+    )
+    try:
+        await pool.open(wait=True, timeout=10)
+        saver = AsyncPostgresSaver(pool)
+        await saver.setup()  # Create tables if needed
+    except BaseException:
+        await pool.close()
+        raise
+    _checkpoint_pool = pool
+    return saver
+
+
+async def close_checkpointer():
+    """Close the database connections. Called during FastAPI shutdown."""
+    global checkpointer, _checkpoint_pool
+    pool, _checkpoint_pool, checkpointer = _checkpoint_pool, None, None
+    if pool is not None:
+        await pool.close()
+
 
 async def get_checkpointer():
     """
@@ -59,10 +95,9 @@ async def get_checkpointer():
     global checkpointer, app
     if checkpointer is None:
         if POSTGRES_AVAILABLE:
-            logger.info(f"🔧 Initializing PostgreSQL checkpointer: {POSTGRES_URI.split('@')[1]}")
+            logger.info("🔧 Initializing PostgreSQL checkpointer...")
             try:
-                checkpointer = AsyncPostgresSaver.from_conn_string(POSTGRES_URI)
-                await checkpointer.setup()  # Create tables if needed
+                checkpointer = await _open_postgres_checkpointer()
                 logger.info("✅ PostgreSQL checkpointer initialized successfully")
             except Exception as e:
                 logger.error(f"❌ PostgreSQL checkpointer failed: {e}")
@@ -115,6 +150,11 @@ formatted_chat_agent_prompt = chat_agent_prompt.format(
 )
 
 
+def message_text(msg) -> str:
+    """Text of a message. Gemini 3 models return content as a list of blocks, not a string."""
+    return str(getattr(msg, "text", "") or "")
+
+
 class GraphState(TypedDict):
     messages: Annotated[list[Any], add_messages]
     remaining_steps: Optional[int]
@@ -129,10 +169,10 @@ from model_factory import create_rate_limited_model, get_quota_status
 #  MODEL CONFIGURATION FROM ENVIRONMENT VARIABLES
 # -------------------------------
 # Load model names and settings from .env file
-CHAT_MODEL_NAME = os.getenv("CHAT_MODEL_NAME", "gemini-2.0-flash")
-EXP_MODEL_NAME = os.getenv("EXP_MODEL_NAME", "gemini-2.0-flash")
-ITIN_MODEL_NAME = os.getenv("ITIN_MODEL_NAME", "gemini-2.0-flash")
-SUM_MODEL_NAME = os.getenv("SUM_MODEL_NAME", "gemini-2.0-flash")
+CHAT_MODEL_NAME = os.getenv("CHAT_MODEL_NAME", "gemini-3.6-flash")
+EXP_MODEL_NAME = os.getenv("EXP_MODEL_NAME", "gemini-3.6-flash")
+ITIN_MODEL_NAME = os.getenv("ITIN_MODEL_NAME", "gemini-3.6-flash")
+SUM_MODEL_NAME = os.getenv("SUM_MODEL_NAME", "gemini-3.6-flash")
 
 # Model temperature settings (can be customized per model)
 CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0.7"))
@@ -195,82 +235,52 @@ summarization_model = create_rate_limited_model(
 
 
 max_summary_tokens = 500
-summarization_model.bind(max_tokens=max_summary_tokens)
+
+
 def summarize_model_call(state: GraphState):
     """
-    Summarize the conversation history in a LangGraph multi-agent system.
+    Replace older messages with a running summary once the conversation gets long.
 
-    This function is triggered on every user input. However, an actual
-    summarization is only performed when the accumulated conversation
-    history exceeds a configured token threshold. This ensures that the
-    system can retain essential context while preventing the conversation
-    state from becoming too large for efficient processing.
+    Runs on every user message, but only calls the summarization model when the
+    messages that are not summarized yet exceed the token threshold.
     """
-    state_messages = state["messages"]
-    
-
-
-    first_human_msg_id = None
-    last_human_msg_id = None # 
-
-    for msg in state_messages:
-        if isinstance(msg, HumanMessage):
-            if first_human_msg_id is None:
-                first_human_msg_id = msg.id  # set only once
-            last_human_msg_id = msg.id      # keeps updating
-
-
-
-
-    # Get the set of previously summarized message IDs
     running_summary = state.get("summary")
-    summarized_ids = set()
-    if running_summary:
-        summarized_ids = running_summary.summarized_message_ids
+    summarized_ids = running_summary.summarized_message_ids if running_summary else set()
 
-    # Filter out messages that are already summarized
-    # Create a new list with only unsummarized messages
-    unsummarized_messages = [
-        msg for msg in state["messages"] 
-        if msg.id not in summarized_ids
+    # The only system messages in the state are earlier summaries, which
+    # running_summary already covers. The agent adds its own prompt separately.
+    messages = [
+        msg for msg in state["messages"]
+        if msg.id not in summarized_ids and not isinstance(msg, SystemMessage)
     ]
 
+    try:
+        result = summarize_messages(
+            messages,
+            running_summary=running_summary,
+            # The summary must be plain text, not Gemini's list of content blocks
+            model=summarization_model | RunnableLambda(lambda msg: AIMessage(message_text(msg))),
+            max_tokens=1000,  # budget for the summary plus the messages kept
+            max_tokens_before_summary=1000,
+            max_summary_tokens=max_summary_tokens,
+        )
+    except Exception as e:
+        logger.warning(f"⚠️ Summarization failed, continuing with the full conversation: {e}")
+        return {}
 
-    summarization_result = summarize_messages(  
-        unsummarized_messages,
-        # IMPORTANT: Pass running summary, if any
-        running_summary=running_summary,  
-        model=summarization_model, 
-        max_tokens=1000,  # This is the max token budget for the resulting list of messages after summarization. 
-        max_tokens_before_summary=1000,  
-        max_summary_tokens=max_summary_tokens # how long the summry shold be
-    )
+    if not result.running_summary:
+        return {}
 
+    # The agent must always see the user's latest message, even if it was summarized
+    kept = list(result.messages)
+    latest = next((msg for msg in reversed(messages) if isinstance(msg, HumanMessage)), None)
+    if latest and all(msg.id != latest.id for msg in kept):
+        kept.append(latest)
 
-    messeges = summarization_result.messages # this is always ture and have the meseges list to feed to llm
-    running_summary = summarization_result.running_summary
-    to_remove = []
-    rnn_smry  = None
-
-    # TO DO . remove the old running summury meseges as it casues the model confuse if that present
-
-    # remove summurized meseges from the state
-    if running_summary:
-        rnn_smry = running_summary
-        existing_ids = {msg.id for msg in state_messages}
-        for m_id in running_summary.summarized_message_ids:
-            # make sure that we are not removing the latest user messege as it must present
-            if m_id != last_human_msg_id and m_id in existing_ids and (last_human_msg_id!=first_human_msg_id):
-                to_remove.append(RemoveMessage(id=m_id))
-
-    # remove any previous system summary meseges and summrized mesege ids
-    # the agents gets the latest running summury + user mesege
-    state_update = {"messages": to_remove + messeges, 
-                    "summary": rnn_smry}
-
-    return state_update
-
-
+    return {
+        "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + kept,
+        "summary": result.running_summary,
+    }
 
 
 # Itinerary Agent — handles day-wise itinerary modifications + tools
@@ -493,7 +503,7 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
                                 role = 'user' if msg.type == 'human' else 'assistant'
                                 message_history.append({
                                     'role': role,
-                                    'content': msg.content
+                                    'content': message_text(msg)
                                 })
                         
                         # Extract highlights
@@ -617,7 +627,7 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
             # Log all messages for debugging
             for i, msg in enumerate(messages):
                 msg_type = type(msg).__name__
-                content = getattr(msg, 'content', '')
+                content = message_text(msg)
                 logger.info(f"🔍 [{i}] type={msg_type}, content_length={len(content)}, preview={content[:80]}...")
             
             # Strategy: Find the LAST AIMessage that doesn't contain ONLY internal keywords
@@ -645,7 +655,7 @@ async def invoke_agent(message, config_for_this_user, trip_context_summary=None)
             
             for msg in reversed(messages):
                 if type(msg).__name__ == 'AIMessage':
-                    content = getattr(msg, 'content', '')
+                    content = message_text(msg)
                     if content and len(content.strip()) > 0:
                         # Check if this is ONLY internal communication (no user content)
                         is_internal_only = any(pattern in content.lower() for pattern in internal_only_patterns)
