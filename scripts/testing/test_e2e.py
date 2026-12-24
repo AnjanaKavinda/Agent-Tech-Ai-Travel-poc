@@ -8,7 +8,6 @@ import json
 import time
 
 BASE_URL = "http://localhost:8080/chat"
-USER_ID = "test_user_flow"
 THREAD_ID = "test_thread_flow_001"
 
 def send_message(message, step_num):
@@ -23,8 +22,7 @@ def send_message(message, step_num):
     }
     
     headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {USER_ID}"
+        "Content-Type": "application/json"
     }
     
     try:

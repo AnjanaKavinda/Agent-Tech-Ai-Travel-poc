@@ -1,10 +1,13 @@
 from __future__ import annotations
 import os, time, json, asyncio, logging
+
+import httpx
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from datetime import date
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from redis import asyncio as redis_async
 
@@ -13,6 +16,8 @@ from utils import (
     stable_json,
     google_search,
     normalize_items,
+    PHOTO_NAME_RE,
+    resolve_photo_uri,
     resolve_text_to_coords,
     strip_ids_and_coordinates,
     diff_experiences_data,
@@ -196,6 +201,26 @@ class BulkSearchResponse(BaseModel):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+@app.get("/photos/{photo_name:path}")
+async def photo(photo_name: str):
+    """Redirect to a Google Places photo without exposing the API key."""
+    if not PHOTO_NAME_RE.fullmatch(photo_name):
+        raise HTTPException(404, "photo_not_found")
+    if not GOOGLE_MAPS_API_KEY:
+        raise HTTPException(503, "photos_not_configured")
+    try:
+        uri = await resolve_photo_uri(photo_name, GOOGLE_MAPS_API_KEY, REQUEST_TIMEOUT)
+    except httpx.HTTPStatusError as e:
+        logger.warning("Photo lookup failed with status %s", e.response.status_code)
+        # Google answers 400 or 404 for names that are wrong or have expired
+        if e.response.status_code in (400, 404):
+            raise HTTPException(404, "photo_not_found")
+        raise HTTPException(502, "photo_unavailable")
+    except (httpx.HTTPError, KeyError, ValueError) as e:
+        logger.warning("Photo lookup failed: %s", type(e).__name__)
+        raise HTTPException(502, "photo_unavailable")
+    return RedirectResponse(uri, status_code=302, headers={"Cache-Control": "private, max-age=600"})
 
 def _calculate_attraction_limit(in_date: Optional[date], out_date: Optional[date], default_limit: int = 20) -> int:
     """
@@ -574,7 +599,7 @@ async def search(req: SearchRequest) -> SearchResponse:
         logger.error(f"Unexpected error during Google Places search for city={city}: {e}")
         raise HTTPException(500, {"error": "search_unexpected_failure", "message": str(e)})
 
-    items = normalize_items(raw or [], api_key=GOOGLE_MAPS_API_KEY)  # ✅ Pass API key for photo URLs
+    items = normalize_items(raw or [])
     await cache_set(ck, [x.model_dump() for x in items])
     
     logger.info(f"Returning {len(items)} sightseeing items for city={city}, effective_limit={effective_limit}")
@@ -675,7 +700,7 @@ async def _search_single_city(
         logger.error(f"Unexpected error for city={city}: {e}")
         raise
 
-    items = normalize_items(raw or [], api_key=GOOGLE_MAPS_API_KEY)  # ✅ Pass API key for photo URLs
+    items = normalize_items(raw or [])
     await cache_set(ck, [x.model_dump() for x in items])
     
     logger.info(f"Returning {len(items)} attractions for {city} (duration: {duration_days} days)")

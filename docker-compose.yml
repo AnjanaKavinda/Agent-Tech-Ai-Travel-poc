@@ -94,16 +94,22 @@ services:
       REDIS_URL: redis://redis:6379/0
       SERVICE_TOKEN: ${SERVICE_TOKEN:-internal}
       PLANNER_URL: http://travel-planner-service:8000
+      CHAT_POSTGRES_URI: postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@user-db:5432/travel
+      # Verifies sign-in tokens. Leave JWT_SECRET empty to allow guests only.
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_ALG: ${JWT_ALG:-HS256}
+      JWT_ISS: ${JWT_ISS:-https://your-issuer.example}
+      JWT_AUD: ${JWT_AUD:-ai-travel}
       MEMORY_SERVICE_URL: http://memory-service:8000
       MEMO_BASE_URL: http://memory-service:8000
       POSTGRES_USER: ${POSTGRES_USER:-app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY}
-      CHAT_MODEL_NAME: ${CHAT_MODEL_NAME:-gemini-2.0-flash}
-      EXP_MODEL_NAME: ${EXP_MODEL_NAME:-gemini-2.0-flash}
-      ITIN_MODEL_NAME: ${ITIN_MODEL_NAME:-gemini-2.0-flash}
-      SUM_MODEL_NAME: ${SUM_MODEL_NAME:-gemini-2.0-flash}
-      QUERY_MODEL_NAME: ${QUERY_MODEL_NAME:-gemini-2.0-flash}
+      CHAT_MODEL_NAME: ${CHAT_MODEL_NAME:-gemini-3.6-flash}
+      EXP_MODEL_NAME: ${EXP_MODEL_NAME:-gemini-3.6-flash}
+      ITIN_MODEL_NAME: ${ITIN_MODEL_NAME:-gemini-3.6-flash}
+      SUM_MODEL_NAME: ${SUM_MODEL_NAME:-gemini-3.6-flash}
+      QUERY_MODEL_NAME: ${QUERY_MODEL_NAME:-gemini-3.6-flash}
     command: >
       sh -lc "uvicorn main:app --host 0.0.0.0 --port 8000 --root-path /chat"
     depends_on:
@@ -182,6 +188,7 @@ services:
       - .env
       - ./sightseeing-service/.env
     environment:
+      PHOTO_BASE_URL: ${PHOTO_BASE_URL:-http://localhost:8080/sightseeing/photos}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY}
     healthcheck: *default-healthcheck
     deploy:
@@ -204,6 +211,7 @@ services:
       - ./accommodation-service/.env
     environment:
       REDIS_URL: redis://redis:6379/6
+      PHOTO_BASE_URL: ${PHOTO_BASE_URL:-http://localhost:8080/sightseeing/photos}
       GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY}
     depends_on:
       redis: { condition: service_healthy }
@@ -228,6 +236,7 @@ services:
       - ./dining-service/.env
     environment:
       <<: *db_async_env
+      PHOTO_BASE_URL: ${PHOTO_BASE_URL:-http://localhost:8080/sightseeing/photos}
       REDIS_URL: redis://redis:6379/0
       GOOGLE_API_KEY: ${GOOGLE_API_KEY}
     depends_on:

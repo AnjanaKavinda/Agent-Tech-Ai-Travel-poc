@@ -38,7 +38,7 @@ class GeminiClient:
         if not api_key:
             raise RuntimeError("Gemini API key is empty.")
         self._client = _genai_pkg.Client(api_key=api_key)
-        self._default_model = default_model or os.getenv("PLANNER_GEMINI_MODEL", "gemini-2.0-flash")
+        self._default_model = default_model or os.getenv("PLANNER_GEMINI_MODEL", "gemini-3.6-flash")
         self._default_temp = default_temperature if default_temperature is not None else float(os.getenv("PLANNER_GEMINI_TEMPERATURE", "0.2"))
 
     # ---------- helpers ----------
@@ -54,7 +54,7 @@ class GeminiClient:
             raise RuntimeError(
                 "Gemini API key not found. Please set GOOGLE_GEMINI_API_KEY or GEMINI_API_KEY environment variable."
             )
-        model = os.getenv("PLANNER_GEMINI_MODEL", "gemini-2.0-flash")
+        model = os.getenv("PLANNER_GEMINI_MODEL", "gemini-3.6-flash")
         temp = float(os.getenv("PLANNER_GEMINI_TEMPERATURE", "0.2"))
         return cls(api_key=api_key, default_model=model, default_temperature=temp)
 

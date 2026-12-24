@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from difflib import SequenceMatcher
 
@@ -232,51 +234,35 @@ async def google_search(
 # -----------------------------------------------------------------------------
 # Photo URL builder
 # -----------------------------------------------------------------------------
-def build_photo_urls(photos: List[Dict[str, Any]], api_key: str, max_photos: int = 3) -> List[str]:
+PHOTO_MEDIA_URL = "https://places.googleapis.com/v1/{name}/media"
+PHOTO_NAME_RE = re.compile(r"places/[A-Za-z0-9_-]+/photos/[A-Za-z0-9_-]+")
+
+
+def build_photo_urls(photos: List[Dict[str, Any]], max_photos: int = 3) -> List[str]:
     """
-    Build photo URLs from Google Places API v1 photo objects.
-    
-    Photos format from API:
-    {
-      "name": "places/ChIJ.../photos/xyz",
-      "widthPx": 4032,
-      "heightPx": 3024,
-      "authorAttributions": [...]
-    }
-    
-    We build URLs like:
-    https://places.googleapis.com/v1/{photo.name}/media?maxHeightPx=400&maxWidthPx=400&key={api_key}
+    Build links to this service's /photos endpoint from Places photo objects.
+
+    The links go to clients, so they must never contain the Google API key.
+    PHOTO_BASE_URL is the address clients use to reach the endpoint.
     """
-    import logging
-    logger = logging.getLogger("sightseeing-service")
-    
-    if not photos:
-        logger.debug("No photos provided to build_photo_urls")
-        return []
-    if not api_key:
-        logger.warning("No API key provided to build_photo_urls")
-        return []
-    
-    logger.info(f"📸 Building photo URLs from {len(photos)} photos")
-    
-    urls = []
-    for photo in photos[:max_photos]:
-        if not isinstance(photo, dict):
-            continue
-        
-        photo_name = photo.get("name")
-        if not photo_name:
-            logger.debug(f"Photo missing 'name' field: {photo.keys()}")
-            continue
-        
-        # Build media URL with reasonable size constraints
-        # maxHeightPx and maxWidthPx control the returned image size
-        url = f"https://places.googleapis.com/v1/{photo_name}/media?maxHeightPx=800&maxWidthPx=800&key={api_key}"
-        urls.append(url)
-        logger.debug(f"Built photo URL: {url[:80]}...")
-    
-    logger.info(f"✅ Built {len(urls)} photo URLs")
-    return urls
+    base_url = os.getenv("PHOTO_BASE_URL", "http://localhost:8080/sightseeing/photos").rstrip("/")
+    return [
+        f"{base_url}/{photo['name']}"
+        for photo in (photos or [])[:max_photos]
+        if isinstance(photo, dict) and photo.get("name")
+    ]
+
+
+async def resolve_photo_uri(photo_name: str, api_key: str, timeout_secs: float) -> str:
+    """Ask Google for the public, key-free address of a photo."""
+    async with httpx.AsyncClient(timeout=timeout_secs) as client:
+        resp = await client.get(
+            PHOTO_MEDIA_URL.format(name=photo_name),
+            params={"maxHeightPx": 800, "maxWidthPx": 800, "skipHttpRedirect": "true"},
+            headers={"X-Goog-Api-Key": api_key},
+        )
+    resp.raise_for_status()
+    return resp.json()["photoUri"]
 
 
 # -----------------------------------------------------------------------------
@@ -459,7 +445,7 @@ async def resolve_text_to_coords(
 # -----------------------------------------------------------------------------
 # Normalizer for /search items
 # -----------------------------------------------------------------------------
-def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseeing", api_key: str = "") -> List[Item]:
+def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseeing") -> List[Item]:
     """
     Convert raw Places results to Item models used by /search.
     Includes map_url, directions_url, and photo URLs (if we have photos).
@@ -503,7 +489,7 @@ def normalize_items(results: List[Dict[str, Any]], default_tag: str = "sightseei
 
         # ✅ Extract photo URLs
         photos = p.get("photos") or []
-        image_urls = build_photo_urls(photos, api_key, max_photos=3)
+        image_urls = build_photo_urls(photos, max_photos=3)
 
         items.append(
             Item(

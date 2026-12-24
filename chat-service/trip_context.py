@@ -11,7 +11,7 @@ Supports progressive disclosure: collect info incrementally without overwhelming
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -268,6 +268,26 @@ class ComprehensiveTripContext(BaseModel):
     # ==================
     # HELPER METHODS
     # ==================
+    
+    def planned_dates(self) -> tuple[Optional[date], Optional[date]]:
+        """
+        First and last day to plan, both inclusive.
+        
+        The last day comes from end_date, or from the number of days when there is no
+        usable end_date. It is None when neither is known.
+        """
+        def as_date(value):
+            if isinstance(value, str):
+                try:
+                    return date.fromisoformat(value)
+                except ValueError:
+                    return None
+            return value
+        
+        start, end = as_date(self.start_date), as_date(self.end_date)
+        if start and self.duration_days and (end is None or end < start):
+            end = start + timedelta(days=self.duration_days - 1)
+        return start, end
     
     def get_missing_essential_fields(self) -> List[Dict[str, str]]:
         """
@@ -552,9 +572,10 @@ class ComprehensiveTripContext(BaseModel):
             Dict with planner-compatible fields including trip_context for accommodations
         """
         # Calculate duration in days
+        start_date, end_date = self.planned_dates()
         duration_days = None
-        if self.start_date and self.end_date:
-            duration_days = (self.end_date - self.start_date).days + 1
+        if start_date and end_date:
+            duration_days = (end_date - start_date).days + 1
         
         # Build accommodation preference mapping
         accommodation_types = []
@@ -589,8 +610,8 @@ class ComprehensiveTripContext(BaseModel):
             "user_id": None,  # Filled by caller
             "origin": self.origin,
             "destination": self.destination,
-            "depart_date": self.start_date.isoformat() if self.start_date else None,
-            "return_date": self.end_date.isoformat() if self.end_date else None,
+            "depart_date": start_date.isoformat() if start_date else None,
+            "return_date": end_date.isoformat() if end_date else None,
             "pax": self.travelers.total_travelers,
             "budget": self.budget.total,
             "budget_currency": self.budget.currency,
@@ -604,7 +625,7 @@ class ComprehensiveTripContext(BaseModel):
             },
             "experience_queries": self.interests[:3] if self.interests else [],
             # Include accommodations by default if we have enough context
-            "include_accommodations": bool(self.start_date and self.end_date and self.budget.total),
+            "include_accommodations": bool(start_date and end_date and self.budget.total),
             # Full trip context for accommodation suggester
             "trip_context": {
                 "budget": {
@@ -631,8 +652,8 @@ class ComprehensiveTripContext(BaseModel):
                     "total": self.travelers.total_travelers
                 },
                 "dates": {
-                    "start": self.start_date.isoformat() if self.start_date else None,
-                    "end": self.end_date.isoformat() if self.end_date else None
+                    "start": start_date.isoformat() if start_date else None,
+                    "end": end_date.isoformat() if end_date else None
                 },
                 "preferences": {
                     "interests": self.interests,

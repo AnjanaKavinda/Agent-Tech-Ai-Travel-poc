@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import uuid
 import asyncio
 import json
 import logging
@@ -873,8 +874,12 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
     if requested_total_days:
         considerations.append(f"requested_total_days: {requested_total_days}")
 
+    # Every call here carries a complete set of candidates, so it is a new plan and never
+    # an update. A one-off thread ID stops it from reusing another trip's (or city's) state.
+    thread_id = f"plan-{uuid.uuid4()}"
     travel_req = TravelPlanRequest(
         user_id=req.user_id,
+        thread_id=thread_id,
         starting_location=[origin],
         considerations=considerations or None,
         experiences=experiences,
@@ -895,7 +900,12 @@ async def plan_from_candidates(req: CandidatePlanRequest) -> TravelPlanResponse:
         remove_experiences_by_city=None,
     )
 
-    resp = await _manage_day_wise_itinerary_core(travel_req)
+    try:
+        resp = await _manage_day_wise_itinerary_core(travel_req)
+    finally:
+        session_key = (req.user_id, thread_id)
+        _global_user_states.pop(session_key, None)
+        _user_locks.pop(session_key, None)
 
     # pad if needed
     if requested_total_days:
